@@ -164,7 +164,7 @@ fn path_match_helper<'a>(
             return Err(Cancelled);
         }
 
-        if !candidate.char_bag.is_superset(query.char_bag) {
+        if !root_is_file && !candidate.char_bag.is_superset(query.char_bag) {
             continue;
         }
 
@@ -229,6 +229,9 @@ pub fn match_fixed_path_set(
     max_results: usize,
     path_style: PathStyle,
 ) -> Vec<PathMatch> {
+    if max_results == 0 {
+        return Vec::new();
+    }
     let Some(query) = Query::build(query, case) else {
         return Vec::new();
     };
@@ -271,7 +274,7 @@ pub async fn match_path_sets<'a, Set: PathMatchCandidateSet<'a>>(
     executor: BackgroundExecutor,
 ) -> Vec<PathMatch> {
     let path_count: usize = candidate_sets.iter().map(|s| s.len()).sum();
-    if path_count == 0 {
+    if path_count == 0 || max_results == 0 {
         return Vec::new();
     }
 
@@ -353,4 +356,41 @@ pub async fn match_path_sets<'a, Set: PathMatchCandidateSet<'a>>(
     let mut results = segment_results.concat();
     gpui_util::truncate_to_bottom_n_sorted_by(&mut results, max_results, &|a, b| b.cmp(a));
     results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_file_matches_chars_only_present_in_worktree_prefix() {
+        let root = Arc::from(RelPath::from_unix_str("workspace/example.rs").unwrap());
+        let candidates = vec![PathMatchCandidate {
+            is_dir: false,
+            path: RelPath::empty(),
+            char_bag: CharBag::default(),
+        }];
+        let results = match_fixed_path_set(
+            candidates,
+            7,
+            Some(root),
+            "example",
+            Case::Ignore,
+            10,
+            PathStyle::Unix,
+        );
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].worktree_id, 7);
+        assert_eq!(results[0].path.as_unix_str(), "workspace/example.rs");
+        assert!(results[0].path_prefix.is_empty());
+        assert_eq!(results[0].positions, vec![10, 11, 12, 13, 14, 15, 16]);
+    }
+
+    #[test]
+    fn zero_results_does_not_require_nonempty_query() {
+        let results =
+            match_fixed_path_set(Vec::new(), 0, None, "", Case::Ignore, 0, PathStyle::Unix);
+        assert!(results.is_empty());
+    }
 }
