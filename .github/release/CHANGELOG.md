@@ -4,6 +4,10 @@ All notable user-facing changes to Wu are listed here, newest first.
 
 ## Unreleased
 
+**Experience**
+
+- A session row hands its trailing slot back to the title: a compact row is 22px wider, and an expanded row shows its status label again
+
 ## 1.5.1 - 2026-11-27
 
 **Performance**
@@ -15,7 +19,6 @@ All notable user-facing changes to Wu are listed here, newest first.
 **Experience**
 
 - The session list keeps its scroll position when sessions are reordered (any session update used to drag the position back to the top)
-- In compact mode the hover actions no longer reserve space, giving titles 14px more room
 - The update notification shows the release digest (12 characters, a clickable link and the integrity note)
 
 **Fixes**
