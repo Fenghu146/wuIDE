@@ -4,6 +4,10 @@ All notable user-facing changes to Wu are listed here, newest first.
 
 ## Unreleased
 
+**Fixes**
+
+- The agent sidebar session row shows its status text again ("Working" / "Done" / "Input" / "Failed"), and a compact row no longer reserves width for a pin that is not there
+
 ## 1.5.1 - 2026-11-27
 
 **Performance**

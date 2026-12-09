@@ -1274,39 +1274,64 @@ impl AgentPanel {
                         harness_tint.map_or(colors.text_muted, |tint| tint.opacity(0.8)),
                     ))
                     .child(title_content)
-                    .child(
+                    // In a compact row the pin gets no layout box of its own: a
+                    // reserved slot is width the title never gets back, and gpui
+                    // applies group hover at paint time, so a width that follows
+                    // hover would never re-lay-out the row. It shares the time
+                    // column instead, which hides while the row is hovered.
+                    .child(if compact {
+                        div()
+                            .relative()
+                            .w(px(COMPACT_TIME_WIDTH))
+                            .flex_none()
+                            .h(px(14.))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .whitespace_nowrap()
+                                    .text_size(ui(11.))
+                                    .text_color(time_color)
+                                    .group_hover(row_group.clone(), |style| style.invisible())
+                                    .child(time_ago),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .child(hover_action)
+                                    .visible_on_hover(row_group),
+                            )
+                            .into_any_element()
+                    } else {
+                        // The status text is a sibling of the pin, not a child of
+                        // it: `visibility: hidden` on the pin's wrapper also stops
+                        // the status from painting, so the slot must never be
+                        // hidden as a whole.
                         div()
                             .relative()
                             .flex_none()
                             .h(px(14.))
-                            .visible_on_hover(row_group.clone())
                             .child(hover_action)
-                            .when(!compact, |this| {
-                                this.child(
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_end()
-                                        .overflow_hidden()
-                                        .text_color(subline)
-                                        .group_hover(row_group, |style| style.invisible())
-                                        .child(corner),
-                                )
-                            }),
-                    )
-                    .when(compact, |this| {
-                        this.child(
-                            div()
-                                .w(px(COMPACT_TIME_WIDTH))
-                                .flex_none()
-                                .whitespace_nowrap()
-                                .text_right()
-                                .text_size(ui(11.))
-                                .text_color(time_color)
-                                .child(time_ago.clone()),
-                        )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .overflow_hidden()
+                                    .text_color(subline)
+                                    .group_hover(row_group, |style| style.invisible())
+                                    .child(corner),
+                            )
+                            .into_any_element()
                     }),
             )
             .when_some(branch.filter(|_| !compact), |this, branch| {
@@ -2665,7 +2690,7 @@ mod tests {
         assert_eq!(old_range, 1..3);
         assert_eq!(new_range, 1..3);
 
-        let heights = vec![px(32.), px(31.), px(31.), px(31.)];
+        let heights = [px(32.), px(31.), px(31.), px(31.)];
         let list = ListState::new(old.len(), ListAlignment::Top, px(LIST_OVERDRAW));
         list.splice_with_height_hints(0..old.len(), heights.iter().copied());
         list.scroll_to(ListOffset {
