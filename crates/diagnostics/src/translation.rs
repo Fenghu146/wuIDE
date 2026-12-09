@@ -248,11 +248,30 @@ pub(crate) struct DiagnosticTranslations {
     cache_path: Option<Arc<Path>>,
 }
 
+/// The translation cache, when one has been written.
+///
+/// The cache is only written after the first translation, so a missing file is
+/// the normal state of a fresh install rather than a failure to report. Any other
+/// error names the path it could not read, which the old `.log_err()` did not.
+fn load_cache(path: &Path) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            log::error!(
+                "failed to read the diagnostic translation cache at {}: {error}",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
 impl DiagnosticTranslations {
     fn new(cache_path: Option<Arc<Path>>, _cx: &mut Context<Self>) -> Self {
         let cache = cache_path
             .as_ref()
-            .and_then(|path| std::fs::read_to_string(path).log_err())
+            .and_then(|path| load_cache(path))
             .and_then(|text| {
                 serde_json::from_str::<HashMap<String, String>>(&text)
                     .log_err()
@@ -697,5 +716,22 @@ mod tests {
         moved.path = Some("elsewhere/main.c".to_owned());
         moved.line = 40;
         assert_eq!(key, moved.cache_key());
+    }
+
+    #[test]
+    fn a_missing_cache_file_is_not_reported_as_a_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "wuide-diagnostic-cache-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create the temp directory");
+
+        assert_eq!(load_cache(&dir.join("absent.json")), None);
+
+        let present = dir.join("cache.json");
+        std::fs::write(&present, r#"{"key":"译文"}"#).expect("write the cache file");
+        assert_eq!(load_cache(&present).as_deref(), Some(r#"{"key":"译文"}"#));
+
+        std::fs::remove_dir_all(&dir).expect("remove the temp directory");
     }
 }
