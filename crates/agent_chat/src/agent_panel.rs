@@ -1177,20 +1177,21 @@ impl AgentPanel {
                 .justify_center()
                 .child(status_glyph())
         });
-        let hover_action = h_flex()
-            .h(px(14.))
-            .gap(px(4.))
-            .items_center()
-            .when(!compact, |this| this.mr(px(-4.)))
-            .child(self.row_action(
-                &id,
-                RowAction::Pin {
-                    pinned: session.pinned,
-                },
-                compact,
-                cx,
-            ))
-            .visible_on_hover(row_group.clone());
+        let hover_action = || {
+            h_flex()
+                .h(px(14.))
+                .gap(px(4.))
+                .items_center()
+                .when(!compact, |this| this.mr(px(-4.)))
+                .child(self.row_action(
+                    &id,
+                    RowAction::Pin {
+                        pinned: session.pinned,
+                    },
+                    compact,
+                    cx,
+                ))
+        };
         let corner: AnyElement = match status.label() {
             Some(label) => h_flex()
                 .gap(px(4.))
@@ -1274,40 +1275,18 @@ impl AgentPanel {
                         harness_tint.map_or(colors.text_muted, |tint| tint.opacity(0.8)),
                     ))
                     .child(title_content)
-                    .child(
+                    .child(session_row_trailing_slot(
+                        row_group.clone(),
+                        compact,
+                        subline,
                         div()
-                            .relative()
-                            .flex_none()
-                            .h(px(14.))
-                            .visible_on_hover(row_group.clone())
-                            .child(hover_action)
-                            .when(!compact, |this| {
-                                this.child(
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_end()
-                                        .overflow_hidden()
-                                        .text_color(subline)
-                                        .group_hover(row_group, |style| style.invisible())
-                                        .child(corner),
-                                )
-                            }),
-                    )
-                    .when(compact, |this| {
-                        this.child(
-                            div()
-                                .w(px(COMPACT_TIME_WIDTH))
-                                .flex_none()
-                                .whitespace_nowrap()
-                                .text_right()
-                                .text_size(ui(11.))
-                                .text_color(time_color)
-                                .child(time_ago.clone()),
-                        )
-                    }),
+                            .text_size(ui(11.))
+                            .text_color(time_color)
+                            .child(time_ago.clone())
+                            .into_any_element(),
+                        (!compact).then_some(corner),
+                        Some(hover_action().into_any_element()),
+                    )),
             )
             .when_some(branch.filter(|_| !compact), |this, branch| {
                 this.child(
@@ -1393,8 +1372,13 @@ impl AgentPanel {
 
     /// The smallest range of list items that must be replaced to turn `old` into
     /// `new`: everything outside the common prefix and suffix is untouched.
-    /// Splicing only this range keeps gpui from resetting the scroll top, which
-    /// it does whenever the replaced range contains the item at the scroll top.
+    ///
+    /// This is not the range that has to be replaced in the case that happens
+    /// most often. The list is ordered by `updated_at`, newest first, so a session
+    /// that receives a message moves to the front from wherever it was, which
+    /// breaks the prefix and the suffix at once and yields the whole list. The
+    /// scroll position survives in spite of that, not because of it: `render_list`
+    /// re-anchors on the key that was at the scroll top.
     fn list_replacement_range<T: PartialEq>(
         old: &[T],
         new: &[T],
@@ -2024,6 +2008,75 @@ struct EdgeFaded {
     scroll: ScrollHandle,
     list: Option<ListState>,
     target: FadeTarget,
+}
+
+/// The trailing slot of a session row: the pin button, and the information the
+/// pin replaces while the row is hovered.
+///
+/// A compact row has no status label, so the slot used to reserve 18px plus the
+/// gap that separated it from the title for a button nobody could see.
+/// `visible_on_hover` cannot give that space back — it hides with `visibility`,
+/// which keeps the layout box — so the pin is drawn over the relative time
+/// instead of beside it, and the title gets the width.
+///
+/// A non-compact row keeps its status label in flow and the pin covers it, so
+/// hovering reflows nothing either way.
+fn session_row_trailing_slot(
+    row_group: SharedString,
+    compact: bool,
+    text_color: Hsla,
+    time: AnyElement,
+    corner: Option<AnyElement>,
+    pin: Option<AnyElement>,
+) -> AnyElement {
+    let mut corner = corner;
+    let mut pin = pin;
+    if compact {
+        return div()
+            .w(px(COMPACT_TIME_WIDTH))
+            .relative()
+            .flex_none()
+            .text_right()
+            .child(
+                div()
+                    .whitespace_nowrap()
+                    .group_hover(row_group.clone(), |style| style.invisible())
+                    .child(time),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .visible_on_hover(row_group.clone())
+                    .children(pin.take()),
+            )
+            .into_any_element();
+    }
+    div()
+        .relative()
+        .flex_none()
+        .h(px(14.))
+        .child(
+            h_flex()
+                .items_center()
+                .text_color(text_color)
+                .group_hover(row_group.clone(), |style| style.invisible())
+                .children(corner.take()),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_end()
+                .visible_on_hover(row_group.clone())
+                .children(pin.take()),
+        )
+        .into_any_element()
 }
 
 fn faded_label(id: impl Into<ElementId>, fill: bool, label: impl IntoElement) -> EdgeFaded {
@@ -2713,5 +2766,119 @@ mod tests {
             .collect();
         let (old_range, _) = AgentPanel::list_replacement_range(&order, &reordered);
         assert_eq!(old_range, 1..3);
+    }
+
+    #[test]
+    fn a_session_moving_to_the_front_replaces_every_row() {
+        let old: Vec<SharedString> = ["header", "session-a", "session-b", "session-c"]
+            .iter()
+            .map(|key| SharedString::from(key.to_string()))
+            .collect();
+        // Newest first by `updated_at`, so the session that just got a message is
+        // pulled to the front from wherever it was. That breaks the common prefix
+        // and the common suffix at the same time, which is the dominant case and
+        // the one where this optimization does nothing.
+        let new: Vec<SharedString> = ["header", "session-c", "session-a", "session-b"]
+            .iter()
+            .map(|key| SharedString::from(key.to_string()))
+            .collect();
+
+        let (old_range, new_range) = AgentPanel::list_replacement_range(&old, &new);
+        assert_eq!(old_range, 1..old.len());
+        assert_eq!(new_range, 1..new.len());
+    }
+
+    #[gpui::test]
+    fn a_compact_row_hands_the_trailing_slot_back_to_the_title(cx: &mut gpui::TestAppContext) {
+        const ROW_WIDTH: f32 = 300.;
+        const CORNER_WIDTH: f32 = 40.;
+        const GAP: f32 = 4.;
+
+        struct RowProbe {
+            compact: bool,
+        }
+
+        impl Render for RowProbe {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                let row_group = SharedString::from("probe-row");
+                let compact = self.compact;
+                // The row sits below the pointer's initial position so the
+                // hovered measurement is a real hover, not the state a fresh
+                // window starts in.
+                div().pt(px(50.)).child(
+                    div()
+                        .group(row_group.clone())
+                        .w(px(ROW_WIDTH))
+                        .h(px(30.))
+                        .flex()
+                        .gap(px(GAP))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .debug_selector(|| "probe-title".into())
+                                .child("Session title"),
+                        )
+                        .child(session_row_trailing_slot(
+                            row_group,
+                            compact,
+                            Hsla::default(),
+                            div()
+                                .text_size(ui(11.))
+                                .debug_selector(|| "probe-time".into())
+                                .child("5m")
+                                .into_any_element(),
+                            (!compact).then(|| {
+                                div()
+                                    .w(px(CORNER_WIDTH))
+                                    .h(px(14.))
+                                    .debug_selector(|| "probe-corner".into())
+                                    .into_any_element()
+                            }),
+                            Some(div().w(px(18.)).h(px(14.)).into_any_element()),
+                        )),
+                )
+            }
+        }
+
+        let title_width = |compact: bool, hovered: bool, cx: &mut gpui::TestAppContext| -> Pixels {
+            let window = cx.open_window(gpui::size(px(ROW_WIDTH), px(120.)), |_, _| RowProbe {
+                compact,
+            });
+            cx.run_until_parked();
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            if hovered {
+                visual.simulate_mouse_move(
+                    point(px(ROW_WIDTH / 2.), px(60.)),
+                    None,
+                    gpui::Modifiers::default(),
+                );
+                visual.run_until_parked();
+            }
+            visual
+                .debug_bounds("probe-title")
+                .expect("the title should have been rendered")
+                .size
+                .width
+        };
+
+        // A compact row has no status label, so the only thing between the title
+        // and the time column would be the hidden pin slot. 1.5.1 spent 18px plus
+        // one gap on it, leaving 244px here; the pin is now drawn over the time
+        // instead, so the title keeps 22px more.
+        let compact_title = px(ROW_WIDTH - COMPACT_TIME_WIDTH - GAP);
+        assert_eq!(title_width(true, false, cx), compact_title);
+        assert_eq!(
+            title_width(true, true, cx),
+            compact_title,
+            "the pin overlays the time column, so hovering must not move the title"
+        );
+        // A non-compact row keeps its status label in flow and the pin covers it.
+        assert_eq!(title_width(false, false, cx), px(ROW_WIDTH - CORNER_WIDTH - GAP));
+        assert_eq!(
+            title_width(false, true, cx),
+            px(ROW_WIDTH - CORNER_WIDTH - GAP),
+            "hovering swaps the label for the pin without reflowing the title"
+        );
     }
 }
