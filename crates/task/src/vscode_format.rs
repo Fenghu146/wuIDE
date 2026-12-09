@@ -1,7 +1,6 @@
 use anyhow::bail;
 use collections::HashMap;
 use serde::Deserialize;
-use util::ResultExt;
 
 use crate::{EnvVariableReplacer, TaskTemplate, TaskTemplates, VariableName};
 
@@ -103,7 +102,7 @@ impl VsCodeTaskDefinition {
         // E.g. if the command is missing due to `dependsOn` presence, we can check other_attributes first before doing this (and provide nice error message)
         // catch-all if on value.command presence.
         let Some(command) = self.command else {
-            bail!("Missing `type` field in task");
+            bail!("Missing `type` field in task `{}`", self.label);
         };
 
         let (command, args, cwd) = match command {
@@ -163,10 +162,17 @@ impl TryFrom<VsCodeTaskFile> for TaskTemplates {
             .tasks
             .into_iter()
             .filter_map(|vscode_definition| {
-                vscode_definition
-                    .into_zed_format(&replacer)
-                    .log_err()
-                    .flatten()
+                let label = vscode_definition.label.clone();
+                match vscode_definition.into_zed_format(&replacer) {
+                    Ok(template) => template,
+                    Err(error) => {
+                        // The file is the user's, so an entry this editor cannot
+                        // run is not a defect to bury: name the task that was
+                        // skipped instead of logging an anonymous error.
+                        log::warn!("Skipping task `{label}`: {error:#}");
+                        None
+                    }
+                }
             })
             .collect();
         Ok(Self(templates))
@@ -575,5 +581,36 @@ mod tests {
             "shell"
         );
         assert_eq!(generate_label(&None), "Untitled Task");
+    }
+
+    #[test]
+    fn the_error_for_a_task_without_a_type_names_the_task() {
+        let definition: VsCodeTaskDefinition =
+            serde_json_lenient::from_str(r#"{ "label": "lint everything" }"#).unwrap();
+        let error = definition
+            .into_zed_format(&EnvVariableReplacer::new(Default::default()))
+            .expect_err("a task without a type cannot be run");
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("lint everything"),
+            "the error has to name the task a user can go and fix: {message}"
+        );
+    }
+
+    #[test]
+    fn a_task_without_a_type_is_skipped_and_the_rest_still_load() {
+        const TASKS: &str = r#"{
+            "tasks": [
+                { "label": "no type field" },
+                { "label": "run tests", "type": "shell", "command": "cargo test" }
+            ]
+        }"#;
+        let file: VsCodeTaskFile = serde_json_lenient::from_str(TASKS).unwrap();
+        let templates = TaskTemplates::try_from(file).expect("one usable task is enough");
+
+        assert_eq!(templates.0.len(), 1);
+        assert_eq!(templates.0[0].label, "run tests");
+        assert_eq!(templates.0[0].command, "cargo test");
     }
 }
