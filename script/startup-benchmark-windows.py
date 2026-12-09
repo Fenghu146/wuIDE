@@ -86,7 +86,7 @@ def durations_from_log(path):
             if START_MARK in line:
                 frame = None
                 starts.append(parse_log_time(line))
-            elif FRAME_MARK in line and starts:
+            elif FRAME_MARK in line and starts and starts[-1] is not None:
                 frame = parse_log_time(line)
                 duration = (frame - starts[-1]).total_seconds()
                 if 0 <= duration <= MAX_STARTUP_SECONDS:
@@ -142,13 +142,10 @@ def measure_launch(binary, runs, profile_root, keep_logs):
         profile = profile_root / f"run-{run:02d}"
         log_dir = profile / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
-        environment = dict(os.environ)
-        environment["WU_DATA_DIR"] = str(profile)
         started = time.perf_counter()
         process = subprocess.Popen(
             [str(binary), f"--user-data-dir={profile}"],
             cwd=str(profile),
-            env=environment,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
