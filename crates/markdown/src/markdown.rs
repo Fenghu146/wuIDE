@@ -551,6 +551,31 @@ fn extended_parse_count() -> usize {
     EXTENDED_PARSES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The source offset from which a parse may reuse `previous`, or `None` when the
+/// whole text has to be parsed again.
+///
+/// Appending text can only change the last root block: every block before it is
+/// complete, and an append cannot re-open one. So the parse of those blocks is
+/// kept as it is and only the text from the last block start is parsed again,
+/// which is what makes a token delta cheap instead of a full re-parse of the
+/// whole message (#14).
+fn extension_split_of(previous: &ParsedMarkdown, source: &SharedString) -> Option<usize> {
+    let split = *previous.root_block_starts.last()?;
+    if split == 0
+        || source.len() <= previous.source.len()
+        || !source.as_ref().starts_with(previous.source.as_ref())
+    {
+        return None;
+    }
+    // Link and footnote definitions are document-wide: a definition added later
+    // changes how the text before it renders, so a document that has any is
+    // always parsed as a whole.
+    if !previous.link_definition_spans.is_empty() || !previous.footnote_definitions.is_empty() {
+        return None;
+    }
+    Some(split)
+}
+
 /// Parse only the part of `source` that starts at `split`, the start of the last
 /// root block of `previous`, and keep the previous parse of the blocks before
 /// it.
@@ -580,12 +605,14 @@ fn extend_parsed(
     EXTENDED_PARSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
     // Every range in the tail is relative to the tail, so it moves by `split`.
-    // Only a code block carries a second range inside its event.
-    let root_blocks = previous
+    let mut root_block_starts = previous
         .root_block_starts
         .iter()
-        .filter(|start| **start < split)
-        .count();
+        .copied()
+        .filter(|start| *start < split)
+        .collect::<Vec<_>>();
+    let root_blocks = root_block_starts.len();
+
     let mut events = Vec::with_capacity(previous.events.len() + tail.events.len());
     events.extend(
         previous
@@ -601,19 +628,13 @@ fn extend_parsed(
         )
     }));
 
-    let mut root_block_starts = previous
-        .root_block_starts
-        .iter()
-        .copied()
-        .filter(|start| *start < split)
-        .collect::<Vec<_>>();
     root_block_starts.extend(tail.root_block_starts.into_iter().map(|start| start + split));
 
     let mut html_blocks = previous
         .html_blocks
-        .clone()
-        .into_iter()
-        .filter(|(start, _)| *start < split)
+        .iter()
+        .filter(|(start, _)| **start < split)
+        .map(|(start, block)| (*start, block.clone()))
         .collect::<BTreeMap<_, _>>();
     html_blocks.extend(
         tail.html_blocks
@@ -623,9 +644,9 @@ fn extend_parsed(
 
     let mut metadata_blocks = previous
         .metadata_blocks
-        .clone()
-        .into_iter()
-        .filter(|(start, _)| *start < split)
+        .iter()
+        .filter(|(start, _)| **start < split)
+        .map(|(start, block)| (*start, block.clone()))
         .collect::<BTreeMap<_, _>>();
     metadata_blocks.extend(tail.metadata_blocks.into_iter().map(|(start, mut block)| {
         block.content_range = block.content_range.start + split..block.content_range.end + split;
@@ -640,9 +661,11 @@ fn extend_parsed(
         .filter(|(_, index)| **index < split)
         .map(|(slug, index)| (slug.clone(), *index))
         .collect::<HashMap<_, _>>();
-    for (slug, index) in tail.heading_slugs {
-        heading_slugs.insert(slug, index + split);
-    }
+    heading_slugs.extend(
+        tail.heading_slugs
+            .into_iter()
+            .map(|(slug, index)| (slug, index + split)),
+    );
 
     Some(ParsedMarkdownData {
         events,
@@ -1086,38 +1109,9 @@ impl Markdown {
         self.pending_parse = Some(self.start_background_parse(cx));
     }
 
-    /// The source offset from which this parse may reuse the previous one.
-    ///
-    /// Appending text can only change the last root block: every block before it
-    /// is complete, and an append cannot re-open one. So the parse of those
-    /// blocks is kept as it is and only the text from the last block start is
-    /// parsed again, which is what makes a token delta cheap instead of a full
-    /// re-parse of the whole message (#14).
-    ///
-    /// `None` means the source is not a plain extension of the parsed one, and
-    /// the whole text has to be parsed.
-    fn extension_split(&self) -> Option<usize> {
-        let previous = &self.parsed_markdown;
-        let split = *previous.root_block_starts.last()?;
-        if split == 0 || previous.source.is_empty() || self.source.len() <= previous.source.len() {
-            return None;
-        }
-        if !self.source.as_ref().starts_with(previous.source.as_ref()) {
-            return None;
-        }
-        // Link and footnote definitions are document-wide: a definition added
-        // later changes how the text before it renders, so a document that has
-        // any is always parsed as a whole.
-        if !previous.link_definition_spans.is_empty() || !previous.footnote_definitions.is_empty()
-        {
-            return None;
-        }
-        Some(split)
-    }
-
     fn start_background_parse(&self, cx: &Context<Self>) -> Task<()> {
         let source = self.source.clone();
-        let extension_split = self.extension_split();
+        let extension_split = extension_split_of(&self.parsed_markdown, &self.source);
         let previous = self.parsed_markdown.clone();
         let should_parse_links_only = self.options.parse_links_only;
         let should_parse_block_quotes = self.options.parse_block_quotes;
@@ -1163,17 +1157,18 @@ impl Markdown {
                     should_parse_metadata_blocks,
                 )
             });
-            // The parse a delta extends still owns the resolved languages of the
-            // blocks it keeps, so only the tail asks the registry.
-            let base = extension.as_ref().map(|_| &previous);
-            let parsed = extension.unwrap_or_else(|| {
-                parse_markdown_with_options(
-                    &source,
-                    should_parse_html,
-                    should_parse_heading_slugs,
-                    should_parse_metadata_blocks,
-                )
-            });
+            let (parsed, base) = match extension {
+                Some(parsed) => (parsed, Some(previous)),
+                None => (
+                    parse_markdown_with_options(
+                        &source,
+                        should_parse_html,
+                        should_parse_heading_slugs,
+                        should_parse_metadata_blocks,
+                    ),
+                    None,
+                ),
+            };
             let events = parsed.events;
             let language_names = parsed.language_names;
             let paths = parsed.language_paths;
@@ -1185,14 +1180,17 @@ impl Markdown {
             let link_definition_spans = parsed.link_definition_spans;
             let has_untagged_code_block = parsed.has_untagged_code_block;
             let mut images_by_source_offset = HashMap::default();
-            let mut languages_by_name = base
-                .map(|previous| previous.languages_by_name.clone())
-                .unwrap_or_default();
-            let mut languages_by_path = base
-                .map(|previous| previous.languages_by_path.clone())
-                .unwrap_or_default();
-            let mut fallback_code_block_language = base
-                .and_then(|previous| previous.fallback_code_block_language.clone());
+            // The blocks the delta keeps already have their languages resolved,
+            // so only the tail asks the registry.
+            let (mut languages_by_name, mut languages_by_path, mut fallback_code_block_language) =
+                match base {
+                    Some(previous) => (
+                        previous.languages_by_name,
+                        previous.languages_by_path,
+                        previous.fallback_code_block_language,
+                    ),
+                    None => (TreeMap::default(), TreeMap::default(), None),
+                };
             if let Some(registry) = language_registry.as_ref() {
                 for name in language_names {
                     if languages_by_name.contains_key(&name) {
@@ -4834,18 +4832,8 @@ mod tests {
     /// One streaming step, with the same guards `Markdown::extension_split`
     /// uses. Returns the parse and whether it reused the previous one.
     fn stream_step(previous: &ParsedMarkdown, source: &SharedString) -> (ParsedMarkdown, bool) {
-        let extended = previous.root_block_starts.last().copied().and_then(|split| {
-            if split == 0
-                || previous.source.is_empty()
-                || source.len() <= previous.source.len()
-                || !source.as_ref().starts_with(previous.source.as_ref())
-                || !previous.link_definition_spans.is_empty()
-                || !previous.footnote_definitions.is_empty()
-            {
-                return None;
-            }
-            extend_parsed(previous, source, split, false, true, true)
-        });
+        let extended = extension_split_of(previous, source)
+            .and_then(|split| extend_parsed(previous, source, split, false, true, true));
         match extended {
             Some(data) => (into_parsed(data, source.clone()), true),
             None => (full_parse(source), false),
