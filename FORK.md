@@ -24,7 +24,7 @@
   - 可用环境变量 `WU_AGENT_DATA_DIR` 覆盖。
 - DeepSeek 通过 `--data-dir` 指向该目录。
 - Pi 额外准备私有 `$HOME`（`pi-home/.pi/...`），并在每次启动时从用户已有的 `~/.pi/agent` 镜像 `auth.json` / `models.json` / `models-store.json` 与去掉 `packages`、`enabledModels` 的 `settings.json`——保留模型与凭据，不装载需要 `npm` 的全局扩展。cc-switch 切换配置后写的就是 `~/.pi/agent`，所以下一次对话就会用上新供应商/模型，不需要清空隔离目录。
-- 真实的 `~/.gitconfig` 会在每次启动时复制到 Pi 的私有 `$HOME`（`HOME` 已被隔离，git 看不到外面的那份）。复制带账本（`~/.gitconfig.wu-mirror` 记下上次写入的摘要）：只有当沙盒里的副本仍是上次写下的内容时才会被刷新。也就是说，Pi 在会话里执行 `git config --global` 修改的副本不会被下次启动覆盖；想让它重新跟随真实配置，删掉 `pi-home/.gitconfig` 即可（被跳过的镜像会在日志里留一条说明）。
+- 真实的 `~/.gitconfig` 会在每次启动时复制到 Pi 的私有 `$HOME`（`HOME` 已被隔离，git 看不到外面的那份）。复制带账本（`~/.gitconfig.wu-mirror` 记下上次写入的摘要）：只有当沙盒里的副本仍是上次写下的内容时才会被刷新。也就是说，Pi 在会话里执行 `git config --global` 修改的副本不会被下次启动覆盖；想让它重新跟随真实配置，删掉 `pi-home/.gitconfig` 即可（被跳过的镜像会在日志里留一条说明）。升级前就存在、还没有账本的旧副本按修改时间判断：比真实配置新说明是沙盒里改过的，保留；更旧说明只是镜像过时了，刷新。
 
 ## 4. 图标
 
