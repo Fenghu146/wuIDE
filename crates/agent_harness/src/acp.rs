@@ -52,7 +52,7 @@ const PI_THINKING_CONFIG_ID: &str = "thought_level";
 
 // Bump when the addendum text changes, so a file written by an older build is
 // recognizable. Pi reads it from the agent directory on every start.
-const PI_ADDENDUM_VERSION: u32 = 4;
+const PI_ADDENDUM_VERSION: u32 = 5;
 
 const GIT_IDENTITY_VARIABLES: [&str; 4] = [
     "GIT_AUTHOR_NAME",
@@ -650,6 +650,13 @@ time it starts you.
   call it again.
 - This file is shared by every project and every chat, so it holds no project or
   session state. Derive anything project-specific from the working directory.
+- Your `HOME` is a private sandbox (`pi-home`), not the user's real home. Tool
+  installers that resolve paths from `HOME` write into that sandbox: `go install`
+  defaults to `GOPATH=$HOME/go` with binaries in `$HOME/go/bin`, and other
+  toolchains behave the same way. If you install a tool for the user to keep
+  using, set the destination explicitly (for example `GOBIN`) or tell them where
+  it landed, or they will not find it on their normal PATH. The IDE's gopls uses
+  the system environment and its own `GOBIN`, so it is unaffected.
 - Reply in the language the user writes in.
 "#
     )
@@ -2512,6 +2519,7 @@ mod tests {
             "`AGENTS.md`",
             "`repo_map`",
             "`diagnostics`",
+            "`GOPATH=$HOME/go`",
             "Reply in the language the user writes in",
         ] {
             assert!(text.contains(needle), "addendum lost {needle:?}");
