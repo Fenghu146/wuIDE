@@ -15,6 +15,7 @@ All notable user-facing changes to Wu are listed here, newest first.
 **Fixes**
 
 - `repo_map` and `symbols` now open with how old the snapshot is, and name the panel to refresh when it is old enough for the line numbers to be wrong (#17)
+- The isolated home keeps the Git config edits the agent makes there: `git config --global` inside a session is no longer undone by the next launch, while a change made to the real `~/.gitconfig` still reaches the sandbox (#22)
 
 ## 1.5.1 - 2026-11-27
 
