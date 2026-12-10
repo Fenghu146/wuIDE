@@ -4,6 +4,10 @@ All notable user-facing changes to Wu are listed here, newest first.
 
 ## Unreleased
 
+**Fixes**
+
+- `repo_map` and `symbols` now open with how old the snapshot is, and name the panel to refresh when it is old enough for the line numbers to be wrong (#17)
+
 ## 1.5.1 - 2026-11-27
 
 **Performance**
