@@ -953,6 +953,46 @@ fn write_mirror_record(path: &Path, record: &MirrorRecord) -> std::io::Result<()
     restrict_to_owner(path)
 }
 
+/// Stage the new contents next to `path` and rename them into place, so a write
+/// that fails partway leaves the previous file untouched. A mirror that fails
+/// this way must still match its record, or the next launch reads the damaged
+/// copy as a sandbox edit and keeps it forever.
+fn write_file_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    write_file_atomically_with(path, |file| file.write_all(bytes))
+}
+
+fn write_file_atomically_with(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temporary = directory.join(format!(
+        ".{}.{}.tmp",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        write(&mut file)?;
+        restrict_to_owner(&temporary)?;
+        std::fs::rename(&temporary, path)
+    })();
+    if result.is_err()
+        && let Err(error) = std::fs::remove_file(&temporary)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("failed to remove temporary file {temporary:?}: {error}");
+    }
+    result
+}
+
 /// Mirror `source` over `copy`, but never over a copy that changed inside the
 /// sandbox after the last mirror.
 fn mirror_file(source: &Path, copy: &Path, label: &str) {
@@ -1030,12 +1070,9 @@ fn mirror_file(source: &Path, copy: &Path, label: &str) {
             None => {}
         }
     }
-    if let Err(error) = std::fs::write(copy, &source_bytes) {
+    if let Err(error) = write_file_atomically(copy, &source_bytes) {
         log::warn!("failed to mirror the {label} to {copy:?}: {error}");
         return;
-    }
-    if let Err(error) = restrict_to_owner(copy) {
-        log::warn!("failed to restrict permissions on {copy:?}: {error}");
     }
     let record = MirrorRecord {
         source: source_digest,
@@ -2257,6 +2294,46 @@ mod tests {
         // the launch still mirrors it.
         let updated = "[http]\n\tproxy = http://proxy:8080\n[user]\n\tname = First\n";
         std::fs::write(home.join(".gitconfig"), updated).unwrap();
+        mirror_git_config(&pi_home);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), updated);
+    }
+
+    #[test]
+    fn pi_git_config_failed_refresh_keeps_the_copy_for_the_next_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let profile = dir.path().join("profile");
+        let pi_home = dir.path().join("pi-home");
+        for path in [&home, &profile, &pi_home] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let original = "[user]\n\tname = Real Person\n";
+        std::fs::write(home.join(".gitconfig"), original).unwrap();
+
+        let _guard = EnvGuard::set(&[
+            ("HOME", Some(home.as_os_str())),
+            ("USERPROFILE", Some(profile.as_os_str())),
+        ]);
+
+        mirror_git_config(&pi_home);
+        let copy = pi_home.join(".gitconfig");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), original);
+
+        // The user changes the real config, but the refresh fails after writing
+        // only part of the new contents, as a full disk would.
+        let updated = "[http]\n\tproxy = http://proxy:8080\n[user]\n\tname = Real Person\n";
+        std::fs::write(home.join(".gitconfig"), updated).unwrap();
+        let write = |file: &mut std::fs::File| {
+            use std::io::Write as _;
+            file.write_all(b"[http]\n\tproxy = ht")?;
+            Err(std::io::Error::other("no space left on device"))
+        };
+        assert!(write_file_atomically_with(&copy, write).is_err());
+
+        // The failed attempt left neither a damaged copy nor a stray temp file,
+        // so the next launch still matches the record and mirrors the real file.
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), original);
+        assert_eq!(std::fs::read_dir(&pi_home).unwrap().count(), 2);
         mirror_git_config(&pi_home);
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), updated);
     }
