@@ -846,6 +846,29 @@ function freshnessLine(doc, matched, fileCount, now) {
   return `Snapshot written ${formatAge(age)} ago · ${size}`;
 }
 
+// A repository map is only rebuilt when the user opens or refreshes the panel,
+// so it ages on its own while the working tree moves on. An agent that cannot
+// see the age reads line numbers from a file that has since grown (#17).
+const REPO_MAP_STALE_AFTER_SECONDS = 30 * 60;
+
+/**
+ * The line that goes above the map and above one file's symbols.
+ * @param {SnapshotDoc} doc
+ * @param {number} now
+ * @returns {string | null}
+ */
+function repoMapFreshnessLine(doc, now) {
+  const age = snapshotAgeSeconds(doc.generated_at, now);
+  if (age === null) return null;
+  if (age >= REPO_MAP_STALE_AFTER_SECONDS) {
+    return (
+      `Map written ${formatAge(age)} ago; the line numbers may be out of date, so ask the user to ` +
+      "refresh the Repository Map panel if they look wrong."
+    );
+  }
+  return `Map written ${formatAge(age)} ago.`;
+}
+
 /** @param {number} requested @returns {number} */
 function clampDiagnosticsLimit(requested) {
   return Number.isFinite(requested) && requested >= 1
@@ -1074,22 +1097,32 @@ function callTool(name, args) {
   const { doc, legacy } = loaded;
 
   const includeLocals = Boolean(args && args.include_locals);
+  // The age goes above the page, not inside it: the page text is rendered
+  // byte-for-byte by the IDE too (`repo_wiki::symbol_map`), and that renderer
+  // has no timestamp to print.
+  const freshness = repoMapFreshnessLine(doc, Date.now());
+  /** @param {string} page @returns {string} */
+  const withFreshness = (page) => (freshness ? `${freshness}\n\n${page}` : page);
   if (name === "repo_map") {
     return textResult(
-      renderRepoMap(doc, {
-        limit: clampLimit(Number(args && args.limit)),
-        offset: intOption(args && args.offset, 0),
-        filesOnly: Boolean(args && args.files_only),
-        includeLocals,
-        legacy: Boolean(legacy),
-      }),
+      withFreshness(
+        renderRepoMap(doc, {
+          limit: clampLimit(Number(args && args.limit)),
+          offset: intOption(args && args.offset, 0),
+          filesOnly: Boolean(args && args.files_only),
+          includeLocals,
+          legacy: Boolean(legacy),
+        }),
+      ),
     );
   }
   return textResult(
-    renderSymbols(doc, args && args.path, {
-      includeLocals,
-      legacy: Boolean(legacy),
-    }),
+    withFreshness(
+      renderSymbols(doc, args && args.path, {
+        includeLocals,
+        legacy: Boolean(legacy),
+      }),
+    ),
   );
 }
 
@@ -1165,4 +1198,5 @@ module.exports = {
   renderSymbols,
   omittedPathLimit,
   coverageNotes,
+  repoMapFreshnessLine,
 };

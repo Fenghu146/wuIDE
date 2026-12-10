@@ -30,6 +30,7 @@ const {
   renderDiagnostics,
   renderRepoMap,
   renderSymbols,
+  repoMapFreshnessLine,
 } = require("./server.js");
 
 const workdir = mkdtempSync(join(tmpdir(), "wu-repo-map-test-"));
@@ -188,6 +189,37 @@ test("a stale snapshot asks Wu to refresh instead of showing old diagnostics", (
     else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     rmSync(agentDir, { recursive: true, force: true });
   }
+});
+
+/**
+ * @param {import("./server.js").SnapshotDoc} map
+ * @param {number} now
+ * @returns {string}
+ */
+function freshnessLineOrFail(map, now) {
+  const line = repoMapFreshnessLine(map, now);
+  assert.ok(line, "the map has a timestamp, so the age line must exist");
+  return line;
+}
+
+test("the repo map says how old it is", () => {
+  const now = Date.now();
+  const fresh = freshnessLineOrFail(
+    doc({ generated_at: new Date(now - 12_000).toISOString() }),
+    now,
+  );
+  assert.match(fresh, /^Map written 1[12]s ago\.$/);
+  const stale = freshnessLineOrFail(
+    doc({ generated_at: new Date(now - 3 * 60 * 60 * 1000).toISOString() }),
+    now,
+  );
+  assert.match(stale, /^Map written 3h ago; the line numbers may be out of date/);
+  assert.match(stale, /refresh the Repository Map panel/);
+});
+
+// A snapshot the IDE wrote before the field existed must still render.
+test("a repo map without a timestamp prints no age line", () => {
+  assert.equal(repoMapFreshnessLine(doc(), Date.now()), null);
 });
 
 // The IDE renders the same page in Rust (`repo_wiki::symbol_map`) from the same
