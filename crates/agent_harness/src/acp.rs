@@ -886,6 +886,9 @@ struct MirrorRecord {
     source: String,
     /// Digest of the copy as it was written.
     copy: String,
+    /// The copy was already edited when it was adopted, so no later change to
+    /// the real file may replace it.
+    adopted: bool,
 }
 
 /// The bookkeeping file that sits next to a mirrored copy.
@@ -901,27 +904,45 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 fn read_mirror_record(path: &Path) -> Option<MirrorRecord> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            log::warn!("failed to read the mirror record {path:?}: {error}");
+            return None;
+        }
+    };
     let mut source = None;
     let mut copy = None;
+    let mut adopted = false;
     for line in text.lines() {
         if let Some(value) = line.strip_prefix("source ") {
             source = Some(value.trim().to_owned());
         } else if let Some(value) = line.strip_prefix("copy ") {
             copy = Some(value.trim().to_owned());
+        } else if line.trim() == "adopted true" {
+            adopted = true;
         }
     }
-    Some(MirrorRecord {
-        source: source?,
-        copy: copy?,
-    })
+    match (source, copy) {
+        (Some(source), Some(copy)) => Some(MirrorRecord {
+            source,
+            copy,
+            adopted,
+        }),
+        _ => {
+            log::warn!("mirror record {path:?} has no digest pair; treating the copy as unmanaged");
+            None
+        }
+    }
 }
 
 fn write_mirror_record(path: &Path, record: &MirrorRecord) -> std::io::Result<()> {
-    std::fs::write(
-        path,
-        format!("source {}\ncopy {}\n", record.source, record.copy),
-    )?;
+    let mut text = format!("source {}\ncopy {}\n", record.source, record.copy);
+    if record.adopted {
+        text.push_str("adopted true\n");
+    }
+    std::fs::write(path, text)?;
     restrict_to_owner(path)
 }
 
@@ -952,21 +973,24 @@ fn mirror_file(source: &Path, copy: &Path, label: &str) {
         match read_mirror_record(&record_path) {
             // The copy still holds what the last mirror wrote, so the sandbox
             // did not touch it and the real file is the source of truth.
-            Some(record) if record.copy == current_digest => {
+            Some(record) if !record.adopted && record.copy == current_digest => {
                 if current_digest == source_digest {
                     if record.source != source_digest {
                         let record = MirrorRecord {
                             source: source_digest,
                             copy: current_digest,
+                            adopted: false,
                         };
-                        let _ = write_mirror_record(&record_path, &record);
+                        if let Err(error) = write_mirror_record(&record_path, &record) {
+                            log::warn!("failed to record the mirror of the {label}: {error}");
+                        }
                     }
                     return;
                 }
             }
-            // The copy was edited inside the sandbox after the last mirror. That
-            // edit is newer than the file outside, so keep it and say so instead
-            // of undoing it silently.
+            // The copy was edited inside the sandbox, or was adopted as an edit
+            // before this bookkeeping existed. Keep it and say so instead of
+            // undoing it silently.
             Some(_) => {
                 keep_edited_copy(copy, label);
                 return;
@@ -977,10 +1001,20 @@ fn mirror_file(source: &Path, copy: &Path, label: &str) {
             None if current_digest != source_digest => {
                 if written_after(copy, source) {
                     // Newer than the real file, so the change came from inside
-                    // the sandbox. Keep it and leave the ledger unwritten: a
-                    // ledger holding this copy would read the edit as a mirror
-                    // of its own and let the next launch overwrite it.
+                    // the sandbox. Keep it and mark it adopted: a ledger that
+                    // held the copy's own digest would let a later change to the
+                    // real file overwrite this edit. The `copy` slot keeps the
+                    // source digest so a build that predates `adopted` also
+                    // treats it as edited rather than as its own mirror.
                     keep_edited_copy(copy, label);
+                    let record = MirrorRecord {
+                        source: source_digest.clone(),
+                        copy: source_digest,
+                        adopted: true,
+                    };
+                    if let Err(error) = write_mirror_record(&record_path, &record) {
+                        log::warn!("failed to record the adopted {label}: {error}");
+                    }
                     return;
                 }
                 // The real file is the newer one, so the copy is only a stale
@@ -999,6 +1033,7 @@ fn mirror_file(source: &Path, copy: &Path, label: &str) {
     let record = MirrorRecord {
         source: source_digest,
         copy: digest(&source_bytes),
+        adopted: false,
     };
     if let Err(error) = write_mirror_record(&record_path, &record) {
         log::warn!("failed to record the mirror of the {label}: {error}");
@@ -2251,6 +2286,78 @@ mod tests {
         // overwrite it.
         mirror_git_config(&pi_home);
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), edited);
+    }
+
+    #[test]
+    fn pi_git_config_keeps_an_adopted_edit_after_the_real_config_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let profile = dir.path().join("profile");
+        let pi_home = dir.path().join("pi-home");
+        for path in [&home, &profile, &pi_home] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[http]\n\tproxy = http://proxy:3128\n",
+        )
+        .unwrap();
+        let copy = pi_home.join(".gitconfig");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let edited = "[user]\n\tname = Real Person\n";
+        std::fs::write(&copy, edited).unwrap();
+
+        let _guard = EnvGuard::set(&[
+            ("HOME", Some(home.as_os_str())),
+            ("USERPROFILE", Some(profile.as_os_str())),
+        ]);
+
+        // Adopting a legacy copy records that the edit is the sandbox's, not
+        // another mirror we wrote.
+        mirror_git_config(&pi_home);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), edited);
+        let record = std::fs::read_to_string(mirror_record_path(&copy)).unwrap();
+        assert!(record.contains("adopted true"), "record was {record:?}");
+
+        // The real config changes after adoption. Without the marker this fell
+        // through to the refresh path and silently discarded the edit.
+        let updated = "[http]\n\tproxy = http://proxy:8080\n";
+        std::fs::write(home.join(".gitconfig"), updated).unwrap();
+        mirror_git_config(&pi_home);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), edited);
+
+        // Deleting the copy is still the documented way to follow the real
+        // config again.
+        std::fs::remove_file(&copy).unwrap();
+        mirror_git_config(&pi_home);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), updated);
+    }
+
+    #[test]
+    fn pi_git_config_keeps_an_edit_when_the_ledger_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let profile = dir.path().join("profile");
+        let pi_home = dir.path().join("pi-home");
+        for path in [&home, &profile, &pi_home] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(home.join(".gitconfig"), "[http]\n\tproxy = http://proxy:3128\n").unwrap();
+        let copy = pi_home.join(".gitconfig");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let edited = "[user]\n\tname = Real Person\n";
+        std::fs::write(&copy, edited).unwrap();
+        std::fs::write(mirror_record_path(&copy), [0xff, 0xfe, 0x00]).unwrap();
+
+        let _guard = EnvGuard::set(&[
+            ("HOME", Some(home.as_os_str())),
+            ("USERPROFILE", Some(profile.as_os_str())),
+        ]);
+
+        mirror_git_config(&pi_home);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), edited);
+        let record = std::fs::read_to_string(mirror_record_path(&copy)).unwrap();
+        assert!(record.contains("adopted true"), "record was {record:?}");
     }
 
     #[test]
