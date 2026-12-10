@@ -40,7 +40,7 @@ use language::{CharClassifier, Language, LanguageRegistry, ResolvedHighlights, R
 use parser::CodeBlockMetadata;
 use parser::{
     MarkdownEvent, MarkdownTag, MarkdownTagEnd, ParsedMarkdownData, ParsedMetadataBlock,
-    parse_links_and_block_quotes, parse_links_only, parse_markdown_with_options,
+    build_heading_slugs, parse_links_and_block_quotes, parse_links_only, parse_markdown_with_options,
 };
 use pulldown_cmark::{Alignment, BlockQuoteKind};
 use sum_tree::TreeMap;
@@ -560,9 +560,8 @@ fn extended_parse_count() -> usize {
 /// which is what makes a token delta cheap instead of a full re-parse of the
 /// whole message (#14).
 fn extension_split_of(previous: &ParsedMarkdown, source: &SharedString) -> Option<usize> {
-    let split = *previous.root_block_starts.last()?;
-    if split == 0
-        || source.len() <= previous.source.len()
+    let block_start = *previous.root_block_starts.last()?;
+    if source.len() <= previous.source.len()
         || !source.as_ref().starts_with(previous.source.as_ref())
     {
         return None;
@@ -573,7 +572,68 @@ fn extension_split_of(previous: &ParsedMarkdown, source: &SharedString) -> Optio
     if !previous.link_definition_spans.is_empty() || !previous.footnote_definitions.is_empty() {
         return None;
     }
+
+    // A root block start skips the indentation that makes an indented code block
+    // a code block, so the line it sits on is the real start of the text that has
+    // to be parsed again.
+    let previous_source = previous.source.as_ref();
+    let mut split = line_start(previous_source, block_start);
+    // An item appended after a blank line joins the list above it, so that list
+    // is part of what the append can change.
+    while let Some(start) = previous
+        .root_block_starts
+        .iter()
+        .rev()
+        .copied()
+        .find(|start| *start < split)
+    {
+        if !root_block_opens_list(previous, start) {
+            break;
+        }
+        let list_start = line_start(previous_source, start);
+        if list_start == split {
+            break;
+        }
+        split = list_start;
+    }
+    if split == 0 {
+        return None;
+    }
+
+    // A `---` or `+++` line is read as a front matter fence, and the parse of a
+    // tail cannot see the fence that opened before it: an answer that writes its
+    // own YAML would be split in the middle of that block. A fence in the tail
+    // means the region boundary is not trustworthy, so the text is parsed whole.
+    let tail = &source.as_ref()[split..];
+    if tail.lines().any(|line| {
+        let line = line.trim_end();
+        line == "---" || line == "+++"
+    }) {
+        return None;
+    }
     Some(split)
+}
+
+/// The start of the line that holds `offset`.
+fn line_start(source: &str, offset: usize) -> usize {
+    source.as_bytes()[..offset]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |index| index + 1)
+}
+
+/// Whether the root block that starts at `start` is a list, which is the block
+/// an appended item can join.
+fn root_block_opens_list(previous: &ParsedMarkdown, start: usize) -> bool {
+    let mut events = previous
+        .events
+        .iter()
+        .skip_while(|(range, _)| range.start < start);
+    let _root_start = events.next();
+    matches!(
+        events.next(),
+        Some((_, MarkdownEvent::Start(MarkdownTag::List(_))))
+    )
 }
 
 /// Parse only the part of `source` that starts at `split`, the start of the last
@@ -599,6 +659,12 @@ fn extend_parsed(
         parse_metadata_blocks,
     );
     if !tail.link_definition_spans.is_empty() || !tail.footnote_definitions.is_empty() {
+        return None;
+    }
+    // An HTML block keeps a source range for every node of its tree, and this
+    // merge would have to re-base all of them. The full parse stays correct, and
+    // an answer with an HTML block in its tail is rare enough to pay for it.
+    if !tail.html_blocks.is_empty() {
         return None;
     }
     #[cfg(test)]
@@ -650,22 +716,21 @@ fn extend_parsed(
         .collect::<BTreeMap<_, _>>();
     metadata_blocks.extend(tail.metadata_blocks.into_iter().map(|(start, mut block)| {
         block.content_range = block.content_range.start + split..block.content_range.end + split;
+        for row in block.rows.iter_mut().flatten() {
+            row.key = row.key.start + split..row.key.end + split;
+            row.value = row.value.start + split..row.value.end + split;
+        }
         (start + split, block)
     }));
 
-    // A heading in the replaced block may have produced its own slug so far, so
-    // only the slugs of the kept blocks survive.
-    let mut heading_slugs = previous
-        .heading_slugs
-        .iter()
-        .filter(|(_, index)| **index < split)
-        .map(|(slug, index)| (slug.clone(), *index))
-        .collect::<HashMap<_, _>>();
-    heading_slugs.extend(
-        tail.heading_slugs
-            .into_iter()
-            .map(|(slug, index)| (slug, index + split)),
-    );
+    // Slugs are counted across the whole document, so a tail numbered on its own
+    // would reuse a slug the kept blocks already have. Build them from the
+    // merged events instead.
+    let heading_slugs = if parse_heading_slugs {
+        build_heading_slugs(source.as_ref(), &events)
+    } else {
+        HashMap::default()
+    };
 
     Some(ParsedMarkdownData {
         events,
@@ -4824,20 +4889,136 @@ mod tests {
         }
     }
 
-    fn full_parse(source: &str) -> ParsedMarkdown {
-        let data = parse_markdown_with_options(source, false, true, true);
+    fn full_parse_with(
+        source: &str,
+        parse_html: bool,
+        parse_heading_slugs: bool,
+        parse_metadata_blocks: bool,
+    ) -> ParsedMarkdown {
+        let data = parse_markdown_with_options(
+            source,
+            parse_html,
+            parse_heading_slugs,
+            parse_metadata_blocks,
+        );
         into_parsed(data, source.to_string().into())
+    }
+
+    fn full_parse(source: &str) -> ParsedMarkdown {
+        full_parse_with(source, false, true, true)
     }
 
     /// One streaming step, with the same guards `Markdown::extension_split`
     /// uses. Returns the parse and whether it reused the previous one.
     fn stream_step(previous: &ParsedMarkdown, source: &SharedString) -> (ParsedMarkdown, bool) {
-        let extended = extension_split_of(previous, source)
-            .and_then(|split| extend_parsed(previous, source, split, false, true, true));
+        stream_step_with(previous, source, false, true, true)
+    }
+
+    fn stream_step_with(
+        previous: &ParsedMarkdown,
+        source: &SharedString,
+        parse_html: bool,
+        parse_heading_slugs: bool,
+        parse_metadata_blocks: bool,
+    ) -> (ParsedMarkdown, bool) {
+        let extended = extension_split_of(previous, source).and_then(|split| {
+            extend_parsed(
+                previous,
+                source,
+                split,
+                parse_html,
+                parse_heading_slugs,
+                parse_metadata_blocks,
+            )
+        });
         match extended {
             Some(data) => (into_parsed(data, source.clone()), true),
-            None => (full_parse(source), false),
+            None => (
+                full_parse_with(
+                    source,
+                    parse_html,
+                    parse_heading_slugs,
+                    parse_metadata_blocks,
+                ),
+                false,
+            ),
         }
+    }
+
+    /// Stream `answer` in `step`-character chunks and compare every intermediate
+    /// parse with a full parse of the same text.
+    fn assert_streaming_matches_full(
+        answer: &str,
+        step: usize,
+        parse_html: bool,
+        parse_heading_slugs: bool,
+        parse_metadata_blocks: bool,
+    ) {
+        let mut streamed = String::new();
+        let mut parsed = ParsedMarkdown::default();
+        for end in chunk_boundaries(answer, step) {
+            streamed.push_str(&answer[streamed.len()..end]);
+            let source = SharedString::new(streamed.as_str());
+            let (next, _) = stream_step_with(
+                &parsed,
+                &source,
+                parse_html,
+                parse_heading_slugs,
+                parse_metadata_blocks,
+            );
+            let full = full_parse_with(
+                &streamed,
+                parse_html,
+                parse_heading_slugs,
+                parse_metadata_blocks,
+            );
+            assert_eq!(
+                next.events.as_ref(),
+                full.events.as_ref(),
+                "events differ at byte {end}"
+            );
+            assert_eq!(
+                next.root_block_starts.as_ref(),
+                full.root_block_starts.as_ref(),
+                "root blocks differ at byte {end}"
+            );
+            assert_eq!(next.heading_slugs, full.heading_slugs, "slugs at {end}");
+            assert_eq!(
+                next.html_blocks.keys().collect::<Vec<_>>(),
+                full.html_blocks.keys().collect::<Vec<_>>(),
+                "html blocks at {end}"
+            );
+            assert_eq!(
+                next.metadata_blocks, full.metadata_blocks,
+                "metadata blocks at {end}"
+            );
+            parsed = next;
+        }
+    }
+
+    #[test]
+    fn streaming_an_indented_code_block_keeps_its_indentation() {
+        assert_streaming_matches_full("Intro\n\n    fn main() {}\n", 4, false, true, true);
+    }
+
+    #[test]
+    fn a_streamed_item_that_joins_the_list_above_it_stays_in_it() {
+        assert_streaming_matches_full("1. first\n\n1. second\n\n2. third\n", 3, false, true, true);
+    }
+
+    #[test]
+    fn a_streamed_duplicate_heading_keeps_both_anchors() {
+        assert_streaming_matches_full("# Same\n\n# Same\n\nBody\n", 4, false, true, true);
+    }
+
+    #[test]
+    fn streaming_an_html_block_parses_like_a_full_parse() {
+        assert_streaming_matches_full("Intro\n\n<p>Hello <b>world</b></p>\n\nTail\n", 5, true, true, true);
+    }
+
+    #[test]
+    fn a_rule_after_text_is_not_read_as_front_matter() {
+        assert_streaming_matches_full("Intro\n\n---\ntitle: value\n---\n\nBody\n", 4, false, true, true);
     }
 
     fn chunk_boundaries(text: &str, chars_per_step: usize) -> Vec<usize> {
