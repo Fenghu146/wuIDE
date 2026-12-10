@@ -10,7 +10,8 @@
 # Exit status: 0 clean, 1 type errors, 2 the compiler could not be fetched (cold
 # or offline npx cache, or no npx at all). `script/pre-merge-check` reports 1 as
 # a warning and 2 as skipped, so an unreachable cache never turns the merge gate
-# red. CI does not run this.
+# red. The pull-request workflow runs it the same way: both non-zero exits are
+# reported but never fail the job.
 #
 # `typescript` comes from the npx cache and `@types/node` from the checkout's own
 # `crates/wu/resources/agents/node_modules`, which TypeScript reaches by walking

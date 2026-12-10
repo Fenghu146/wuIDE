@@ -1,0 +1,63 @@
+name: pr-checks
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  checks:
+    name: clippy, tests, translations
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux dependencies
+        run: ./script/linux
+
+      # AGENTS.md: use script/clippy, not cargo clippy. It adds --release,
+      # --all-targets, --all-features and --deny warnings for us.
+      - name: Clippy (workspace)
+        run: script/clippy
+
+      # The release gate builds the IDE and dumps actions; PRs only need the
+      # string/command table, which is what --strings-only checks.
+      - name: Translation strings
+        run: script/check-translations --strings-only
+
+      - name: Markdown unit tests
+        run: cargo test -p markdown --lib
+
+      - name: Agent harness unit tests
+        run: cargo test -p agent_harness --lib
+
+      - name: Repository map MCP server tests
+        working-directory: crates/wu/resources/agents/mcp/wu-repo-map
+        run: node --test server.test.js
+
+      # check-mcp-types exits 1 for type errors and 2 when tsc cannot be
+      # fetched. Neither may block a PR: an offline npx cache is routine here,
+      # so a red gate would be ignored within a week. Keep both advisory.
+      - name: Repository map MCP types (advisory)
+        run: |
+          set +e
+          script/check-mcp-types
+          status=$?
+          set -e
+          case "$status" in
+            0) echo "mcp types: clean" ;;
+            1) echo "::warning::mcp types: type errors; see check-mcp-types output" ;;
+            2) echo "mcp types: skipped (tsc unavailable)" ;;
+            *) echo "::warning::mcp types: unexpected exit $status" ;;
+          esac

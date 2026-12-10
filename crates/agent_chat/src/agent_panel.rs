@@ -1276,13 +1276,13 @@ impl AgentPanel {
                     ))
                     .child(title_content)
                     .child(session_row_trailing_slot(
-                        row_group.clone(),
+                        row_group,
                         compact,
                         subline,
                         div()
                             .text_size(ui(11.))
                             .text_color(time_color)
-                            .child(time_ago.clone())
+                            .child(time_ago)
                             .into_any_element(),
                         (!compact).then_some(corner),
                         Some(hover_action().into_any_element()),
@@ -2050,7 +2050,7 @@ fn session_row_trailing_slot(
                     .flex()
                     .items_center()
                     .justify_end()
-                    .visible_on_hover(row_group.clone())
+                    .visible_on_hover(row_group)
                     .children(pin.take()),
             )
             .into_any_element();
@@ -2073,7 +2073,7 @@ fn session_row_trailing_slot(
                 .flex()
                 .items_center()
                 .justify_end()
-                .visible_on_hover(row_group.clone())
+                .visible_on_hover(row_group)
                 .children(pin.take()),
         )
         .into_any_element()
@@ -2718,7 +2718,7 @@ mod tests {
         assert_eq!(old_range, 1..3);
         assert_eq!(new_range, 1..3);
 
-        let heights = vec![px(32.), px(31.), px(31.), px(31.)];
+        let heights = [px(32.), px(31.), px(31.), px(31.)];
         let list = ListState::new(old.len(), ListAlignment::Top, px(LIST_OVERDRAW));
         list.splice_with_height_hints(0..old.len(), heights.iter().copied());
         list.scroll_to(ListOffset {

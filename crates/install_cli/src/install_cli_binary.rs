@@ -73,7 +73,7 @@ async fn install_script(cx: &AsyncApp) -> Result<Option<PathBuf>> {
         .await?;
 
     if output.status.success() {
-        return Ok(Some(link_path.into()));
+        return Ok(Some(link_path));
     }
 
     // osascript reports "User canceled." (error -128) when the administrator

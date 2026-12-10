@@ -48,6 +48,7 @@ fn request(prompt: &str) -> RunRequest {
         attachments: Vec::new(),
         skills: Vec::new(),
         auto_compact_tokens: None,
+        mcp_servers: Vec::new(),
         chrome: false,
         drop_prompt: None,
         ephemeral: false,
