@@ -12,6 +12,9 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
+  # Build clippy without linking against fontconfig; the GUI crates load it at
+  # runtime, and the runner does not need the system package to type-check.
+  RUST_FONTCONFIG_DLOPEN: '1'
 
 jobs:
   checks:
@@ -23,6 +26,10 @@ jobs:
       - name: Install Rust toolchain
         run: rustup show
       - uses: Swatinem/rust-cache@v2
+      - name: Install Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libasound2-dev
 
       # AGENTS.md: use script/clippy, not cargo clippy. It adds --release,
       # --all-targets, --all-features and --deny warnings for us.
