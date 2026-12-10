@@ -968,24 +968,25 @@ fn mirror_file(source: &Path, copy: &Path, label: &str) {
             // edit is newer than the file outside, so keep it and say so instead
             // of undoing it silently.
             Some(_) => {
-                log::info!(
-                    "the sandbox {label} {copy:?} was changed inside the sandbox, so the real {label} is not copied over it; delete the copy to mirror it again"
-                );
+                keep_edited_copy(copy, label);
                 return;
             }
-            // Copies made before this bookkeeping existed: keep the copy as it
-            // is, so an edit from an earlier session survives the upgrade, and
-            // track it from this launch on.
-            None => {
-                let record = MirrorRecord {
-                    source: source_digest,
-                    copy: current_digest,
-                };
-                if let Err(error) = write_mirror_record(&record_path, &record) {
-                    log::warn!("failed to record the mirror of the {label}: {error}");
+            // No ledger: a copy written before this bookkeeping existed. Its
+            // content cannot say which side changed, but the times can, because
+            // `std::fs::copy` stamped the copy with the launch that made it.
+            None if current_digest != source_digest => {
+                if written_after(copy, source) {
+                    // Newer than the real file, so the change came from inside
+                    // the sandbox. Keep it and leave the ledger unwritten: a
+                    // ledger holding this copy would read the edit as a mirror
+                    // of its own and let the next launch overwrite it.
+                    keep_edited_copy(copy, label);
+                    return;
                 }
-                return;
+                // The real file is the newer one, so the copy is only a stale
+                // mirror and this launch refreshes it below.
             }
+            None => {}
         }
     }
     if let Err(error) = std::fs::write(copy, &source_bytes) {
@@ -1001,6 +1002,31 @@ fn mirror_file(source: &Path, copy: &Path, label: &str) {
     };
     if let Err(error) = write_mirror_record(&record_path, &record) {
         log::warn!("failed to record the mirror of the {label}: {error}");
+    }
+}
+
+/// Say that a copy edited inside the sandbox is kept, and how to get the mirror
+/// back.
+fn keep_edited_copy(copy: &Path, label: &str) {
+    log::info!(
+        "the sandbox {label} {copy:?} was changed inside the sandbox, so the real {label} is not copied over it; delete the copy to mirror it again"
+    );
+}
+
+/// Whether `copy` was written after `source`, which is how a copy edited inside
+/// the sandbox is told apart from a mirror that the real file has since
+/// outgrown.
+fn written_after(copy: &Path, source: &Path) -> bool {
+    let modified = |path: &Path| {
+        std::fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+    };
+    match (modified(copy), modified(source)) {
+        (Some(copy_time), Some(source_time)) => copy_time > source_time,
+        // Without times, keeping the copy is the safe side: a copy that survives
+        // costs one log line, a copy that is dropped is lost work.
+        _ => true,
     }
 }
 
@@ -2189,6 +2215,66 @@ mod tests {
         // the launch still mirrors it.
         let updated = "[http]\n\tproxy = http://proxy:8080\n[user]\n\tname = First\n";
         std::fs::write(home.join(".gitconfig"), updated).unwrap();
+        mirror_git_config(&pi_home);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), updated);
+    }
+
+    #[test]
+    fn pi_git_config_keeps_an_old_copy_that_is_newer_than_the_real_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let profile = dir.path().join("profile");
+        let pi_home = dir.path().join("pi-home");
+        for path in [&home, &profile, &pi_home] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        // A mirror from an earlier launch, edited in the sandbox after it, with
+        // no ledger because the copy predates this bookkeeping.
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[http]\n\tproxy = http://proxy:3128\n",
+        )
+        .unwrap();
+        let copy = pi_home.join(".gitconfig");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let edited = "[user]\n\tname = Real Person\n";
+        std::fs::write(&copy, edited).unwrap();
+
+        let _guard = EnvGuard::set(&[
+            ("HOME", Some(home.as_os_str())),
+            ("USERPROFILE", Some(profile.as_os_str())),
+        ]);
+
+        mirror_git_config(&pi_home);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), edited);
+        // A later launch must not read the kept edit as a mirror of its own and
+        // overwrite it.
+        mirror_git_config(&pi_home);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), edited);
+    }
+
+    #[test]
+    fn pi_git_config_refreshes_an_old_copy_that_the_real_file_outgrew() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let profile = dir.path().join("profile");
+        let pi_home = dir.path().join("pi-home");
+        for path in [&home, &profile, &pi_home] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        // A mirror from an earlier launch, untouched in the sandbox, while the
+        // user changed the real config afterwards.
+        let copy = pi_home.join(".gitconfig");
+        std::fs::write(&copy, "[user]\n\tname = Real Person\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let updated = "[http]\n\tproxy = http://proxy:8080\n[user]\n\tname = Real Person\n";
+        std::fs::write(home.join(".gitconfig"), updated).unwrap();
+
+        let _guard = EnvGuard::set(&[
+            ("HOME", Some(home.as_os_str())),
+            ("USERPROFILE", Some(profile.as_os_str())),
+        ]);
+
         mirror_git_config(&pi_home);
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), updated);
     }
