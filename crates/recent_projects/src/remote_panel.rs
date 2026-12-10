@@ -949,7 +949,7 @@ mod tests {
 
         window
             .update(cx, |_, window, cx| {
-                connect_with_modal(
+                let task = connect_with_modal(
                     &workspace,
                     RemoteConnectionOptions::Ssh(SshConnectionOptions {
                         host: "example.com".into(),
@@ -958,6 +958,7 @@ mod tests {
                     window,
                     cx,
                 );
+                task.detach_and_log_err(cx);
             })
             .expect("test window should be open");
         cx.run_until_parked();
