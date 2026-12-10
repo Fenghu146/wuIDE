@@ -862,16 +862,145 @@ fn git_identity_env() -> Vec<(&'static str, std::ffi::OsString)> {
     derived
 }
 
+/// Copy the user's real Git config into the isolated home, so Git there keeps
+/// the credential helper and the proxy the user set up.
+///
+/// The copy is not refreshed blindly. Pi sees the isolated home as its own
+/// `$HOME`, so `git config --global` inside a session edits the copy, and a
+/// copy on every launch undid that with no message (issue #22). The copy is now
+/// only refreshed while it still holds exactly what the last mirror wrote: a
+/// change the user makes outside (a new proxy, a new credential helper) still
+/// reaches the sandbox, and an edit made inside survives.
 fn mirror_git_config(home: &Path) {
     if let Some(source) = real_home_dir().map(|user_home| user_home.join(".gitconfig"))
         && source.is_file()
     {
-        let to = home.join(".gitconfig");
-        if let Err(error) = std::fs::copy(&source, &to) {
-            log::warn!("failed to mirror Git config: {error}");
-        } else if let Err(error) = restrict_to_owner(&to) {
-            log::warn!("failed to restrict permissions on {to:?}: {error}");
+        mirror_file(&source, &home.join(".gitconfig"), "Git config");
+    }
+}
+
+/// What the last mirror left behind, so a later launch can tell a change made in
+/// the real home from one made inside the sandbox.
+struct MirrorRecord {
+    /// Digest of the real file that was copied.
+    source: String,
+    /// Digest of the copy as it was written.
+    copy: String,
+}
+
+/// The bookkeeping file that sits next to a mirrored copy.
+fn mirror_record_path(copy: &Path) -> PathBuf {
+    let mut name = copy.as_os_str().to_owned();
+    name.push(".wu-mirror");
+    PathBuf::from(name)
+}
+
+fn digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn read_mirror_record(path: &Path) -> Option<MirrorRecord> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut source = None;
+    let mut copy = None;
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("source ") {
+            source = Some(value.trim().to_owned());
+        } else if let Some(value) = line.strip_prefix("copy ") {
+            copy = Some(value.trim().to_owned());
         }
+    }
+    Some(MirrorRecord {
+        source: source?,
+        copy: copy?,
+    })
+}
+
+fn write_mirror_record(path: &Path, record: &MirrorRecord) -> std::io::Result<()> {
+    std::fs::write(
+        path,
+        format!("source {}\ncopy {}\n", record.source, record.copy),
+    )?;
+    restrict_to_owner(path)
+}
+
+/// Mirror `source` over `copy`, but never over a copy that changed inside the
+/// sandbox after the last mirror.
+fn mirror_file(source: &Path, copy: &Path, label: &str) {
+    let source_bytes = match std::fs::read(source) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("failed to read the real {label} {source:?}: {error}");
+            }
+            return;
+        }
+    };
+    let source_digest = digest(&source_bytes);
+    let record_path = mirror_record_path(copy);
+    let current = match std::fs::read(copy) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            log::warn!("failed to read the sandbox {label} {copy:?}: {error}");
+            return;
+        }
+    };
+    if let Some(current) = &current {
+        let current_digest = digest(current);
+        match read_mirror_record(&record_path) {
+            // The copy still holds what the last mirror wrote, so the sandbox
+            // did not touch it and the real file is the source of truth.
+            Some(record) if record.copy == current_digest => {
+                if current_digest == source_digest {
+                    if record.source != source_digest {
+                        let record = MirrorRecord {
+                            source: source_digest,
+                            copy: current_digest,
+                        };
+                        let _ = write_mirror_record(&record_path, &record);
+                    }
+                    return;
+                }
+            }
+            // The copy was edited inside the sandbox after the last mirror. That
+            // edit is newer than the file outside, so keep it and say so instead
+            // of undoing it silently.
+            Some(_) => {
+                log::info!(
+                    "the sandbox {label} {copy:?} was changed inside the sandbox, so the real {label} is not copied over it; delete the copy to mirror it again"
+                );
+                return;
+            }
+            // Copies made before this bookkeeping existed: keep the copy as it
+            // is, so an edit from an earlier session survives the upgrade, and
+            // track it from this launch on.
+            None => {
+                let record = MirrorRecord {
+                    source: source_digest,
+                    copy: current_digest,
+                };
+                if let Err(error) = write_mirror_record(&record_path, &record) {
+                    log::warn!("failed to record the mirror of the {label}: {error}");
+                }
+                return;
+            }
+        }
+    }
+    if let Err(error) = std::fs::write(copy, &source_bytes) {
+        log::warn!("failed to mirror the {label} to {copy:?}: {error}");
+        return;
+    }
+    if let Err(error) = restrict_to_owner(copy) {
+        log::warn!("failed to restrict permissions on {copy:?}: {error}");
+    }
+    let record = MirrorRecord {
+        source: source_digest,
+        copy: digest(&source_bytes),
+    };
+    if let Err(error) = write_mirror_record(&record_path, &record) {
+        log::warn!("failed to record the mirror of the {label}: {error}");
     }
 }
 
@@ -1999,6 +2128,69 @@ mod tests {
             std::fs::read_to_string(pi_home.join(".gitconfig")).unwrap(),
             config
         );
+    }
+
+    #[test]
+    fn pi_git_config_keeps_an_edit_made_inside_the_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let profile = dir.path().join("profile");
+        let pi_home = dir.path().join("pi-home");
+        for path in [&home, &profile, &pi_home] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let original = "[http]\n\tproxy = http://proxy:3128\n[user]\n\tname = Real Person\n";
+        std::fs::write(home.join(".gitconfig"), original).unwrap();
+
+        let _guard = EnvGuard::set(&[
+            ("HOME", Some(home.as_os_str())),
+            ("USERPROFILE", Some(profile.as_os_str())),
+        ]);
+
+        // The first launch seeds the copy from the real config.
+        mirror_git_config(&pi_home);
+        let copy = pi_home.join(".gitconfig");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), original);
+
+        // The agent runs `git config --global --unset http.proxy` in a session.
+        let edited = "[user]\n\tname = Real Person\n";
+        std::fs::write(&copy, edited).unwrap();
+
+        // A launch with no change outside keeps the edit.
+        mirror_git_config(&pi_home);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), edited);
+
+        // So does a launch after the user changed the real config.
+        std::fs::write(home.join(".gitconfig"), "[user]\n\tname = Someone Else\n").unwrap();
+        mirror_git_config(&pi_home);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), edited);
+    }
+
+    #[test]
+    fn pi_git_config_follows_the_real_config_while_the_copy_is_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let profile = dir.path().join("profile");
+        let pi_home = dir.path().join("pi-home");
+        for path in [&home, &profile, &pi_home] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(home.join(".gitconfig"), "[user]\n\tname = First\n").unwrap();
+
+        let _guard = EnvGuard::set(&[
+            ("HOME", Some(home.as_os_str())),
+            ("USERPROFILE", Some(profile.as_os_str())),
+        ]);
+
+        mirror_git_config(&pi_home);
+        let copy = pi_home.join(".gitconfig");
+
+        // The user sets a proxy in the real config; nothing touched the copy, so
+        // the launch still mirrors it.
+        let updated = "[http]\n\tproxy = http://proxy:8080\n[user]\n\tname = First\n";
+        std::fs::write(home.join(".gitconfig"), updated).unwrap();
+        mirror_git_config(&pi_home);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), updated);
     }
 
     #[test]

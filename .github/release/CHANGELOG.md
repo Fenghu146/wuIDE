@@ -4,6 +4,10 @@ All notable user-facing changes to Wu are listed here, newest first.
 
 ## Unreleased
 
+**Fixes**
+
+- The isolated home keeps the Git config edits the agent makes there: `git config --global` inside a session is no longer undone by the next launch, while a change made to the real `~/.gitconfig` still reaches the sandbox (#22)
+
 ## 1.5.1 - 2026-11-27
 
 **Performance**
