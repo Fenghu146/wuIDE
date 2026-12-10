@@ -39,8 +39,8 @@ use i18n::t;
 use language::{CharClassifier, Language, LanguageRegistry, ResolvedHighlights, Rope};
 use parser::CodeBlockMetadata;
 use parser::{
-    MarkdownEvent, MarkdownTag, MarkdownTagEnd, ParsedMetadataBlock, parse_links_and_block_quotes,
-    parse_links_only, parse_markdown_with_options,
+    MarkdownEvent, MarkdownTag, MarkdownTagEnd, ParsedMarkdownData, ParsedMetadataBlock,
+    parse_links_and_block_quotes, parse_links_only, parse_markdown_with_options,
 };
 use pulldown_cmark::{Alignment, BlockQuoteKind};
 use sum_tree::TreeMap;
@@ -541,6 +541,148 @@ impl MarkdownEscaper {
     }
 }
 
+/// How many parses went through the tail path, so a test can tell that the
+/// streaming entity uses it instead of only checking the result.
+#[cfg(test)]
+static EXTENDED_PARSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+fn extended_parse_count() -> usize {
+    EXTENDED_PARSES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Parse only the part of `source` that starts at `split`, the start of the last
+/// root block of `previous`, and keep the previous parse of the blocks before
+/// it.
+///
+/// Returns `None` when the tail cannot stand on its own: a link or footnote
+/// definition in it changes how the kept blocks render, so that text takes the
+/// full parse instead.
+fn extend_parsed(
+    previous: &ParsedMarkdown,
+    source: &SharedString,
+    split: usize,
+    parse_html: bool,
+    parse_heading_slugs: bool,
+    parse_metadata_blocks: bool,
+) -> Option<ParsedMarkdownData> {
+    let tail = source.as_ref().get(split..)?;
+    let tail = parse_markdown_with_options(
+        tail,
+        parse_html,
+        parse_heading_slugs,
+        parse_metadata_blocks,
+    );
+    if !tail.link_definition_spans.is_empty() || !tail.footnote_definitions.is_empty() {
+        return None;
+    }
+    #[cfg(test)]
+    EXTENDED_PARSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    // Every range in the tail is relative to the tail, so it moves by `split`.
+    // Only a code block carries a second range inside its event.
+    let root_blocks = previous
+        .root_block_starts
+        .iter()
+        .filter(|start| **start < split)
+        .count();
+    let mut events = Vec::with_capacity(previous.events.len() + tail.events.len());
+    events.extend(
+        previous
+            .events
+            .iter()
+            .filter(|(range, _)| range.start < split)
+            .cloned(),
+    );
+    events.extend(tail.events.into_iter().map(|(range, event)| {
+        (
+            range.start + split..range.end + split,
+            shift_markdown_event(event, split, root_blocks),
+        )
+    }));
+
+    let mut root_block_starts = previous
+        .root_block_starts
+        .iter()
+        .copied()
+        .filter(|start| *start < split)
+        .collect::<Vec<_>>();
+    root_block_starts.extend(tail.root_block_starts.into_iter().map(|start| start + split));
+
+    let mut html_blocks = previous
+        .html_blocks
+        .clone()
+        .into_iter()
+        .filter(|(start, _)| *start < split)
+        .collect::<BTreeMap<_, _>>();
+    html_blocks.extend(
+        tail.html_blocks
+            .into_iter()
+            .map(|(start, block)| (start + split, block)),
+    );
+
+    let mut metadata_blocks = previous
+        .metadata_blocks
+        .clone()
+        .into_iter()
+        .filter(|(start, _)| *start < split)
+        .collect::<BTreeMap<_, _>>();
+    metadata_blocks.extend(tail.metadata_blocks.into_iter().map(|(start, mut block)| {
+        block.content_range = block.content_range.start + split..block.content_range.end + split;
+        (start + split, block)
+    }));
+
+    // A heading in the replaced block may have produced its own slug so far, so
+    // only the slugs of the kept blocks survive.
+    let mut heading_slugs = previous
+        .heading_slugs
+        .iter()
+        .filter(|(_, index)| **index < split)
+        .map(|(slug, index)| (slug.clone(), *index))
+        .collect::<HashMap<_, _>>();
+    for (slug, index) in tail.heading_slugs {
+        heading_slugs.insert(slug, index + split);
+    }
+
+    Some(ParsedMarkdownData {
+        events,
+        language_names: tail.language_names,
+        language_paths: tail.language_paths,
+        root_block_starts,
+        html_blocks,
+        metadata_blocks,
+        heading_slugs,
+        // The prefix is empty for both by the guards above.
+        footnote_definitions: HashMap::default(),
+        link_definition_spans: Vec::new(),
+        has_untagged_code_block: tail.has_untagged_code_block,
+    })
+}
+
+fn shift_markdown_event(
+    event: MarkdownEvent,
+    offset: usize,
+    root_blocks: usize,
+) -> MarkdownEvent {
+    match event {
+        // The tail counts its own root blocks from zero, so every index in it
+        // moves by the number of blocks the prefix contributed.
+        MarkdownEvent::RootEnd(index) => MarkdownEvent::RootEnd(index + root_blocks),
+        MarkdownEvent::Start(MarkdownTag::CodeBlock { kind, metadata }) => {
+            MarkdownEvent::Start(MarkdownTag::CodeBlock {
+                kind,
+                metadata: CodeBlockMetadata {
+                    content_range: metadata.content_range.start + offset
+                        ..metadata.content_range.end + offset,
+                    line_count: metadata.line_count,
+                    is_fenced_closed: metadata.is_fenced_closed,
+                },
+            })
+        }
+        event => event,
+    }
+}
+
 impl Markdown {
     pub fn new(
         source: SharedString,
@@ -944,8 +1086,39 @@ impl Markdown {
         self.pending_parse = Some(self.start_background_parse(cx));
     }
 
+    /// The source offset from which this parse may reuse the previous one.
+    ///
+    /// Appending text can only change the last root block: every block before it
+    /// is complete, and an append cannot re-open one. So the parse of those
+    /// blocks is kept as it is and only the text from the last block start is
+    /// parsed again, which is what makes a token delta cheap instead of a full
+    /// re-parse of the whole message (#14).
+    ///
+    /// `None` means the source is not a plain extension of the parsed one, and
+    /// the whole text has to be parsed.
+    fn extension_split(&self) -> Option<usize> {
+        let previous = &self.parsed_markdown;
+        let split = *previous.root_block_starts.last()?;
+        if split == 0 || previous.source.is_empty() || self.source.len() <= previous.source.len() {
+            return None;
+        }
+        if !self.source.as_ref().starts_with(previous.source.as_ref()) {
+            return None;
+        }
+        // Link and footnote definitions are document-wide: a definition added
+        // later changes how the text before it renders, so a document that has
+        // any is always parsed as a whole.
+        if !previous.link_definition_spans.is_empty() || !previous.footnote_definitions.is_empty()
+        {
+            return None;
+        }
+        Some(split)
+    }
+
     fn start_background_parse(&self, cx: &Context<Self>) -> Task<()> {
         let source = self.source.clone();
+        let extension_split = self.extension_split();
+        let previous = self.parsed_markdown.clone();
         let should_parse_links_only = self.options.parse_links_only;
         let should_parse_block_quotes = self.options.parse_block_quotes;
         let should_parse_html = self.options.parse_html;
@@ -980,12 +1153,27 @@ impl Markdown {
                 );
             }
 
-            let parsed = parse_markdown_with_options(
-                &source,
-                should_parse_html,
-                should_parse_heading_slugs,
-                should_parse_metadata_blocks,
-            );
+            let extension = extension_split.and_then(|split| {
+                extend_parsed(
+                    &previous,
+                    &source,
+                    split,
+                    should_parse_html,
+                    should_parse_heading_slugs,
+                    should_parse_metadata_blocks,
+                )
+            });
+            // The parse a delta extends still owns the resolved languages of the
+            // blocks it keeps, so only the tail asks the registry.
+            let base = extension.as_ref().map(|_| &previous);
+            let parsed = extension.unwrap_or_else(|| {
+                parse_markdown_with_options(
+                    &source,
+                    should_parse_html,
+                    should_parse_heading_slugs,
+                    should_parse_metadata_blocks,
+                )
+            });
             let events = parsed.events;
             let language_names = parsed.language_names;
             let paths = parsed.language_paths;
@@ -997,17 +1185,28 @@ impl Markdown {
             let link_definition_spans = parsed.link_definition_spans;
             let has_untagged_code_block = parsed.has_untagged_code_block;
             let mut images_by_source_offset = HashMap::default();
-            let mut languages_by_name = TreeMap::default();
-            let mut languages_by_path = TreeMap::default();
-            let mut fallback_code_block_language = None;
+            let mut languages_by_name = base
+                .map(|previous| previous.languages_by_name.clone())
+                .unwrap_or_default();
+            let mut languages_by_path = base
+                .map(|previous| previous.languages_by_path.clone())
+                .unwrap_or_default();
+            let mut fallback_code_block_language = base
+                .and_then(|previous| previous.fallback_code_block_language.clone());
             if let Some(registry) = language_registry.as_ref() {
                 for name in language_names {
+                    if languages_by_name.contains_key(&name) {
+                        continue;
+                    }
                     if let Ok(language) = registry.language_for_name_or_extension(&name).await {
                         languages_by_name.insert(name, language);
                     }
                 }
 
                 for path in paths {
+                    if languages_by_path.contains_key(&path) {
+                        continue;
+                    }
                     if let Ok(language) = registry
                         .load_language_for_file_path(Path::new(path.as_ref()))
                         .await
@@ -1016,7 +1215,10 @@ impl Markdown {
                     }
                 }
 
-                if has_untagged_code_block && let Some(fallback) = &fallback {
+                if has_untagged_code_block
+                    && fallback_code_block_language.is_none()
+                    && let Some(fallback) = &fallback
+                {
                     fallback_code_block_language =
                         registry.language_for_name(fallback.as_ref()).await.ok();
                 }
@@ -4605,6 +4807,180 @@ impl RenderedText {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
+
+    fn into_parsed(data: ParsedMarkdownData, source: SharedString) -> ParsedMarkdown {
+        ParsedMarkdown {
+            source,
+            events: data.events.into(),
+            languages_by_name: TreeMap::default(),
+            languages_by_path: TreeMap::default(),
+            root_block_starts: data.root_block_starts.into(),
+            html_blocks: data.html_blocks,
+            metadata_blocks: data.metadata_blocks,
+            heading_slugs: data.heading_slugs,
+            footnote_definitions: data.footnote_definitions,
+            link_definition_spans: data.link_definition_spans.into(),
+            fallback_code_block_language: None,
+            code_block_highlights: Arc::default(),
+        }
+    }
+
+    fn full_parse(source: &str) -> ParsedMarkdown {
+        let data = parse_markdown_with_options(source, false, true, true);
+        into_parsed(data, source.to_string().into())
+    }
+
+    /// One streaming step, with the same guards `Markdown::extension_split`
+    /// uses. Returns the parse and whether it reused the previous one.
+    fn stream_step(previous: &ParsedMarkdown, source: &SharedString) -> (ParsedMarkdown, bool) {
+        let extended = previous.root_block_starts.last().copied().and_then(|split| {
+            if split == 0
+                || previous.source.is_empty()
+                || source.len() <= previous.source.len()
+                || !source.as_ref().starts_with(previous.source.as_ref())
+                || !previous.link_definition_spans.is_empty()
+                || !previous.footnote_definitions.is_empty()
+            {
+                return None;
+            }
+            extend_parsed(previous, source, split, false, true, true)
+        });
+        match extended {
+            Some(data) => (into_parsed(data, source.clone()), true),
+            None => (full_parse(source), false),
+        }
+    }
+
+    fn chunk_boundaries(text: &str, chars_per_step: usize) -> Vec<usize> {
+        let mut boundaries = Vec::new();
+        for (count, (index, _)) in text.char_indices().enumerate() {
+            if count > 0 && count % chars_per_step == 0 {
+                boundaries.push(index);
+            }
+        }
+        boundaries.push(text.len());
+        boundaries
+    }
+
+    #[test]
+    fn streaming_an_answer_parses_to_the_same_events_as_a_full_parse() {
+        let answer = "First paragraph with **bold** text.\n\n- one\n- two\n\n## Heading\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n\nLast paragraph that keeps on growing, with `code` and a [link](https://example.com).\n";
+        let mut streamed = String::new();
+        let mut parsed = ParsedMarkdown::default();
+        let (mut extended, mut steps) = (0, 0);
+        for end in chunk_boundaries(answer, 3) {
+            streamed.push_str(&answer[streamed.len()..end]);
+            let source = SharedString::new(streamed.as_str());
+            let (next, did_extend) = stream_step(&parsed, &source);
+            let full = full_parse(&streamed);
+            assert_eq!(
+                next.events.as_ref(),
+                full.events.as_ref(),
+                "events differ at byte {end}"
+            );
+            assert_eq!(
+                next.root_block_starts.as_ref(),
+                full.root_block_starts.as_ref(),
+                "root blocks differ at byte {end}"
+            );
+            assert_eq!(next.heading_slugs, full.heading_slugs, "slugs at {end}");
+            assert_eq!(
+                next.metadata_blocks.keys().collect::<Vec<_>>(),
+                full.metadata_blocks.keys().collect::<Vec<_>>(),
+                "metadata blocks at {end}"
+            );
+            parsed = next;
+            extended += usize::from(did_extend);
+            steps += 1;
+        }
+        assert!(
+            extended * 2 > steps,
+            "only {extended} of {steps} steps reused the earlier parse"
+        );
+    }
+
+    #[gpui::test]
+    fn streaming_appends_reuse_the_parse_of_the_earlier_blocks(cx: &mut TestAppContext) {
+        let answer = "Intro text.\n\n## Steps\n\n```rust\nfn main() {}\n```\n\nLast paragraph that keeps growing";
+        let markdown = cx.new(|cx| Markdown::new("".into(), None, None, cx));
+        let before = extended_parse_count();
+        let (mut streamed, mut steps) = (String::new(), 0);
+        for end in chunk_boundaries(answer, 5) {
+            let delta = answer[streamed.len()..end].to_owned();
+            streamed.push_str(&delta);
+            markdown.update(cx, |markdown, cx| markdown.append(&delta, cx));
+            cx.run_until_parked();
+            steps += 1;
+        }
+
+        let (source_text, events, root_block_starts) = markdown.read_with(cx, |markdown, _| {
+            (
+                markdown.source().clone(),
+                markdown.parsed_markdown().events().clone(),
+                markdown.parsed_markdown().root_block_starts().clone(),
+            )
+        });
+        assert_eq!(source_text.as_ref(), answer);
+        let full = full_parse(answer);
+        assert_eq!(
+            events.as_ref(),
+            full.events.as_ref(),
+            "the streamed parse must end up with the events of a full parse"
+        );
+        assert_eq!(root_block_starts.as_ref(), full.root_block_starts.as_ref());
+        assert!(
+            extended_parse_count() - before > steps / 2,
+            "only {} of {steps} parses reused the earlier blocks",
+            extended_parse_count() - before
+        );
+    }
+
+    #[test]
+    #[ignore = "measurement only; run with -- --ignored --nocapture"]
+    fn streaming_parse_cost() {
+        let mut answer = String::new();
+        for paragraph in 0..40 {
+            answer.push_str(&format!(
+                "Paragraph {paragraph} explains the change and keeps the reader on the point, with `inline code` and **emphasis**.\n\n"
+            ));
+            if paragraph % 10 == 9 {
+                answer.push_str("```rust\nfn example() -> u32 {\n    42\n}\n```\n\n");
+            }
+        }
+        let boundaries = chunk_boundaries(&answer, 4);
+
+        let mut streamed = String::new();
+        let mut full_parsed = ParsedMarkdown::default();
+        let full_start = Instant::now();
+        for end in &boundaries {
+            streamed.push_str(&answer[streamed.len()..*end]);
+            full_parsed = full_parse(&streamed);
+        }
+        let full_elapsed = full_start.elapsed();
+
+        let mut streamed = String::new();
+        let mut tail_parsed = ParsedMarkdown::default();
+        let tail_start = Instant::now();
+        for end in &boundaries {
+            streamed.push_str(&answer[streamed.len()..*end]);
+            let (next, _) = stream_step(&tail_parsed, &SharedString::new(streamed.as_str()));
+            tail_parsed = next;
+        }
+        let tail_elapsed = tail_start.elapsed();
+
+        let deltas = boundaries.len() as f64;
+        println!(
+            "answer {} bytes in {} deltas\n  full parse each delta: {:?} ({:.2} ms per delta)\n  tail parse each delta: {:?} ({:.2} ms per delta)\n  same events: {}",
+            answer.len(),
+            boundaries.len(),
+            full_elapsed,
+            full_elapsed.as_secs_f64() * 1000.0 / deltas,
+            tail_elapsed,
+            tail_elapsed.as_secs_f64() * 1000.0 / deltas,
+            full_parsed.events.as_ref() == tail_parsed.events.as_ref(),
+        );
+    }
     use gpui::{
         Modifiers, RenderImage, ScrollDelta, ScrollWheelEvent, TestAppContext, TouchPhase,
         UpdateGlobal, VisualTestContext, size,

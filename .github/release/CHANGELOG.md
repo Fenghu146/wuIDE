@@ -4,6 +4,10 @@ All notable user-facing changes to Wu are listed here, newest first.
 
 ## Unreleased
 
+**Performance**
+
+- A streaming answer no longer re-parses the whole message on every token delta: only the last block is parsed again, and the earlier blocks keep the parse they already have (0.17 ms to 0.02 ms per delta in the measurement in #14)
+
 ## 1.5.1 - 2026-11-27
 
 **Performance**
