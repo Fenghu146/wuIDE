@@ -101,7 +101,7 @@ impl ParseState {
 
 const MAX_DUPLICATE_HEADING_SLUGS: usize = 128;
 
-fn build_heading_slugs(
+pub(crate) fn build_heading_slugs(
     source: &str,
     events: &[(Range<usize>, MarkdownEvent)],
 ) -> HashMap<SharedString, usize> {

@@ -4,6 +4,10 @@ All notable user-facing changes to Wu are listed here, newest first.
 
 ## Unreleased
 
+**Performance**
+
+- A streaming answer no longer re-parses the whole message on every token delta: only the last block is parsed again, and the earlier blocks keep the parse they already have
+
 **Experience**
 
 - A session row hands its trailing slot back to the title: a compact row is 22px wider, and an expanded row shows its status label again
