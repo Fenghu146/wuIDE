@@ -42,6 +42,15 @@ jobs:
       - name: Agent harness unit tests
         run: cargo test -p agent_harness --lib
 
+      # The fork's own crates: without these steps their tests only run
+      # when someone remembers to run them locally, so cross-test state
+      # leaks (shared fallback database) stayed invisible in CI.
+      - name: Agent chat unit tests
+        run: cargo test -p agent_chat --lib
+
+      - name: Repository wiki tests
+        run: cargo test -p repo_wiki
+
       - name: Repository map MCP server tests
         working-directory: crates/wu/resources/agents/mcp/wu-repo-map
         run: node --test server.test.js
