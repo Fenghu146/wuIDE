@@ -1381,15 +1381,9 @@ impl AgentPanel {
             .into_any_element()
     }
 
-    /// The smallest range of list items that must be replaced to turn `old` into
-    /// `new`: everything outside the common prefix and suffix is untouched.
-    ///
-    /// This is not the range that has to be replaced in the case that happens
-    /// most often. The list is ordered by `updated_at`, newest first, so a session
-    /// that receives a message moves to the front from wherever it was, which
-    /// breaks the prefix and the suffix at once and yields the whole list. The
-    /// scroll position survives in spite of that, not because of it: `render_list`
-    /// re-anchors on the key that was at the scroll top.
+    /// The smallest range of row measurements that must be replaced to turn
+    /// `old` into `new`: rows in the common prefix and suffix keep the
+    /// measurement they already have at that index.
     fn list_replacement_range<T: PartialEq>(
         old: &[T],
         new: &[T],
@@ -1451,22 +1445,24 @@ impl AgentPanel {
             })
             .unzip();
         if order != self.session_list_order {
-            // Only splice the range whose identity actually changed. gpui resets
-            // the scroll top to the start of the replaced range whenever that
-            // range contains the scroll-top item, so replacing everything on
-            // every session update drags the user back to the top.
+            // The list state stores row measurements, not session identities: a
+            // session moving to the front leaves every measurement at its index
+            // valid when the row heights are unchanged. Comparing keys here
+            // would splice the whole list on every update.
             let (old_range, new_range) =
-                Self::list_replacement_range(&self.session_list_order, &order);
+                Self::list_replacement_range(&self.session_list_heights, &heights);
             let scroll_top = self.session_list.logical_scroll_top();
             let anchor = self
                 .session_list_order
                 .get(scroll_top.item_ix)
                 .cloned()
                 .and_then(|key| order.iter().position(|candidate| candidate == &key));
-            self.session_list.splice_with_height_hints(
-                old_range,
-                heights[new_range].iter().copied(),
-            );
+            if old_range != new_range || !old_range.is_empty() {
+                self.session_list.splice_with_height_hints(
+                    old_range,
+                    heights[new_range].iter().copied(),
+                );
+            }
             if let Some(anchor) = anchor {
                 // splice_items is synchronous: it rewrites the sum tree and the
                 // scroll offset in the same borrow_mut, so restoring here cannot
@@ -2738,8 +2734,9 @@ mod tests {
         });
         assert_eq!(list.logical_scroll_top().item_ix, 2);
 
-        // Replay what render_list does: splice only the changed range, then
-        // restore the scroll top by the key that was at the top beforehand.
+        // Replay the splice path render_list takes when row measurements differ:
+        // replace only the changed range, then restore the scroll top by the key
+        // that was at the top beforehand.
         let scroll_top = list.logical_scroll_top();
         let anchor_key = old.get(scroll_top.item_ix).cloned().unwrap();
         let anchor = new.iter().position(|candidate| candidate == &anchor_key);
@@ -2780,23 +2777,68 @@ mod tests {
     }
 
     #[test]
-    fn a_session_moving_to_the_front_replaces_every_row() {
+    fn last_session_moving_to_the_front_replaces_no_rows() {
         let old: Vec<SharedString> = ["header", "session-a", "session-b", "session-c"]
             .iter()
             .map(|key| SharedString::from(key.to_string()))
             .collect();
-        // Newest first by `updated_at`, so the session that just got a message is
-        // pulled to the front from wherever it was. That breaks the common prefix
-        // and the common suffix at the same time, which is the dominant case and
-        // the one where this optimization does nothing.
+        // Newest first by `updated_at`: the session that just got a message is
+        // pulled from the last row to the front, so every key changes position.
         let new: Vec<SharedString> = ["header", "session-c", "session-a", "session-b"]
             .iter()
             .map(|key| SharedString::from(key.to_string()))
             .collect();
+        let old_heights: Vec<Pixels> = [px(32.), px(31.), px(31.), px(31.)].into();
+        let new_heights = old_heights.clone();
 
-        let (old_range, new_range) = AgentPanel::list_replacement_range(&old, &new);
-        assert_eq!(old_range, 1..old.len());
-        assert_eq!(new_range, 1..new.len());
+        let (old_range, new_range) =
+            AgentPanel::list_replacement_range(&old_heights, &new_heights);
+        assert!(old_range.is_empty(), "every row keeps the same measurement");
+        assert_eq!(old_range, new_range);
+
+        // With no splice, the keyed scroll anchor alone follows the session to
+        // the row it now occupies.
+        let list = ListState::new(old.len(), ListAlignment::Top, px(LIST_OVERDRAW));
+        list.splice_with_height_hints(0..old.len(), old_heights.iter().copied());
+        list.scroll_to(ListOffset {
+            item_ix: 3,
+            offset_in_item: px(7.),
+        });
+        let scroll_top = list.logical_scroll_top();
+        let anchor_key = old.get(scroll_top.item_ix).cloned();
+        let anchor = anchor_key
+            .and_then(|key| new.iter().position(|candidate| candidate == &key));
+        assert_eq!(anchor, Some(1));
+        if let Some(anchor) = anchor {
+            list.scroll_to(ListOffset {
+                item_ix: anchor,
+                offset_in_item: scroll_top.offset_in_item,
+            });
+        }
+        let restored = list.logical_scroll_top();
+        assert_eq!(new[restored.item_ix], "session-c");
+        assert_eq!(restored.offset_in_item, px(7.));
+    }
+
+    #[test]
+    fn replacement_range_handles_insertions_deletions_and_reorders() {
+        let before_insertion: Vec<Pixels> = [px(32.), px(31.), px(31.)].into();
+        let after_insertion: Vec<Pixels> = [px(32.), px(44.), px(31.), px(31.)].into();
+        let (old_range, new_range) =
+            AgentPanel::list_replacement_range(&before_insertion, &after_insertion);
+        assert_eq!((old_range, new_range), (1..1, 1..2));
+
+        let before_deletion: Vec<Pixels> = [px(32.), px(31.), px(44.), px(31.)].into();
+        let after_deletion: Vec<Pixels> = [px(32.), px(31.), px(31.)].into();
+        let (old_range, new_range) =
+            AgentPanel::list_replacement_range(&before_deletion, &after_deletion);
+        assert_eq!((old_range, new_range), (2..3, 2..2));
+
+        let before_reorder: Vec<Pixels> = [px(32.), px(40.), px(30.), px(50.)].into();
+        let after_reorder: Vec<Pixels> = [px(32.), px(30.), px(40.), px(50.)].into();
+        let (old_range, new_range) =
+            AgentPanel::list_replacement_range(&before_reorder, &after_reorder);
+        assert_eq!((old_range, new_range), (1..3, 1..3));
     }
 
     #[gpui::test]
