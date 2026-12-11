@@ -86,9 +86,9 @@ If you want the editor to stop talking to the extension registry, set `"server_u
 
 WuIDE builds the same way Zed does. See the [Zed development docs](https://zed.dev/docs/development), [FORK.md](./FORK.md) for the fork-specific packaging notes (bundled agent runtimes, icon and bundle scripts), and [SYNC.md](./SYNC.md) for how this fork tracks upstream.
 
-## Licensing
+## License and source availability
 
-WuIDE is distributed under **GPL-3.0-or-later**, with Apache-2.0 components where marked. See [LICENSE-GPL](./LICENSE-GPL) and [LICENSE-APACHE](./LICENSE-APACHE), and [NOTICE](./NOTICE) for the upstream attribution this fork carries.
+WuIDE is distributed under **GPL-3.0-or-later**, with Apache-2.0 components where marked. The top-level [LICENSE](./LICENSE) names both; the full texts are [LICENSE-GPL](./LICENSE-GPL) and [LICENSE-APACHE](./LICENSE-APACHE), and [NOTICE](./NOTICE) records the upstream attribution this fork carries. The generated [THIRD-PARTY-NOTICES.txt](./THIRD-PARTY-NOTICES.txt) collects the licenses of Rust dependencies, themes and icons.
 
 Bundled third-party runtimes have their own licenses, shipped alongside them:
 
@@ -97,7 +97,7 @@ Bundled third-party runtimes have their own licenses, shipped alongside them:
 - `pi-acp` — MIT
 - `@earendil-works/pi-coding-agent` — MIT
 
-Because this is GPL software, anyone you give a build to is entitled to the corresponding source. That source is this repository at the release tag — so when sharing a build, share the tag it was built from too.
+This is a personal fork, not an upstream release. Because the code is GPL, anyone you give a build to is entitled to the corresponding source. That source is this repository at the release tag — nothing is withheld — so when sharing a build, share the tag it was built from too.
 
 ## Acknowledgements
 
