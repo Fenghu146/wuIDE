@@ -45,10 +45,10 @@ curl -fsSL https://raw.githubusercontent.com/Fenghu146/wuIDE/main/script/install
 
 1. **下载。** 从 [releases 页面](https://github.com/Fenghu146/wuIDE/releases/latest)下载适合你 Mac 的磁盘镜像，打开后把 WuIDE 拖进 `/Applications`。
 
-2. **清除隔离属性，或用“仍要打开”放行。** 在终端运行下面的命令，然后正常打开 WuIDE：
+2. **清除隔离属性，或用“仍要打开”放行。** Finder 里显示为「WuIDE」，但安装包文件名是 `IDE.app`（保留此名以便更新找到同一路径）。在终端运行下面的命令，然后正常打开：
 
    ```sh
-   xattr -dr com.apple.quarantine /Applications/WuIDE.app
+   xattr -dr com.apple.quarantine /Applications/IDE.app
    ```
 
    不用终端也可以：先打开一次 WuIDE（会提示“无法打开”或“Apple 无法验证”），然后到 **系统设置 → 隐私与安全性 → 仍要打开**，确认即可。
