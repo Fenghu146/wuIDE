@@ -12,6 +12,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use settings::{SettingsStore, VsCodeSettingsSource};
 use std::sync::Arc;
+
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use ui::{
     Divider, KeyBinding, ParentElement as _, StatefulInteractiveElement,
     WithScrollbar as _, prelude::*, rems_from_px,
@@ -51,6 +54,47 @@ pub struct ImportCursorSettings {
 }
 
 pub const FIRST_OPEN: &str = "first_open";
+
+#[cfg(target_os = "macos")]
+pub(crate) const QUARANTINE_NOTICE_SHOWN: &str = "macos_quarantine_notice_shown";
+
+#[cfg(target_os = "macos")]
+pub(crate) static SHOW_QUARANTINE_NOTICE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+fn app_carries_quarantine_attribute() -> bool {
+    let Ok(binary_path) = std::env::current_exe() else {
+        zlog::error!("Could not determine the running binary path for quarantine detection");
+        return false;
+    };
+
+    let mut candidates = vec![binary_path.as_path()];
+    let mut ancestor = binary_path.as_path();
+    while let Some(parent) = ancestor.parent() {
+        if parent.extension().and_then(|extension| extension.to_str()) == Some("app") {
+            candidates.push(parent);
+            break;
+        }
+        ancestor = parent;
+    }
+
+    candidates.into_iter().any(|path| {
+        match std::process::Command::new("/usr/bin/xattr")
+            .args(["-p", "com.apple.quarantine"])
+            .arg(path)
+            .output()
+        {
+            Ok(output) => output.status.success(),
+            Err(error) => {
+                zlog::error!(
+                    "Could not read the quarantine attribute on {}: {error}",
+                    path.display()
+                );
+                false
+            }
+        }
+    })
+}
 
 actions!(
     onboarding,
@@ -174,6 +218,26 @@ pub fn init(cx: &mut App) {
 }
 
 pub fn show_onboarding_view(app_state: Arc<AppState>, cx: &mut App) -> Task<anyhow::Result<()>> {
+    #[cfg(target_os = "macos")]
+    {
+        let kvp = KeyValueStore::global(cx);
+        let notice_already_shown = match kvp.read_kvp(QUARANTINE_NOTICE_SHOWN) {
+            Ok(value) => value.is_some(),
+            Err(error) => {
+                zlog::error!("Could not read the quarantine notice flag: {error}");
+                false
+            }
+        };
+        let show_quarantine_notice = !notice_already_shown && app_carries_quarantine_attribute();
+        SHOW_QUARANTINE_NOTICE.store(show_quarantine_notice, Ordering::Relaxed);
+        if show_quarantine_notice {
+            db::write_and_log(cx, move || async move {
+                kvp.write_kvp(QUARANTINE_NOTICE_SHOWN.to_string(), "true".to_string())
+                    .await
+            });
+        }
+    }
+
     open_new(
         Default::default(),
         app_state,

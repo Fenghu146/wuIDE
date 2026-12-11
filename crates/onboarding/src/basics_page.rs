@@ -7,6 +7,9 @@ use project::project_settings::ProjectSettings;
 use settings::{BaseKeymap, Settings, update_settings_file};
 use theme::{Appearance, SystemAppearance, ThemeRegistry};
 use theme_settings::{ThemeAppearanceMode, ThemeName, ThemeSelection, ThemeSettings};
+#[cfg(target_os = "macos")]
+use ui::Callout;
+
 use ui::{
     StatefulInteractiveElement, SwitchField, TintColor, ToggleButtonGroup, ToggleButtonGroupSize,
     ToggleButtonSimple, ToggleButtonWithIcon, Tooltip, prelude::*,
@@ -417,6 +420,73 @@ fn render_install_cli_section(tab_index: &mut isize) -> impl IntoElement {
         )
 }
 
+#[cfg(target_os = "macos")]
+const CLEAR_QUARANTINE_COMMAND: &str = "xattr -dr com.apple.quarantine /Applications/WuIDE.app";
+
+#[cfg(target_os = "macos")]
+fn notice_text(english: &'static str, chinese: &'static str) -> SharedString {
+    match i18n::language() {
+        i18n::Language::SimplifiedChinese => SharedString::new_static(chinese),
+        _ => SharedString::new_static(english),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn render_macos_quarantine_notice() -> impl IntoElement {
+    use gpui::ClipboardItem;
+
+    Callout::new()
+        .severity(Severity::Warning)
+        .icon(IconName::Warning)
+        .title(notice_text(
+            "macOS blocked WuIDE on first open",
+            "macOS 在首次打开时拦截了 WuIDE",
+        ))
+        .description_slot(
+            v_flex()
+                .gap_1()
+                .child(
+                    Label::new(notice_text(
+                        "WuIDE is unsigned and unnotarized, so Gatekeeper may block its first open. Run this command in Terminal, then reopen WuIDE:",
+                        "WuIDE 未经签名和公证，因此 Gatekeeper 可能会拦截首次打开。请在终端运行以下命令，然后重新打开 WuIDE：",
+                    ))
+                    .color(Color::Muted),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(Label::new(CLEAR_QUARANTINE_COMMAND))
+                        .child(
+                            Button::new(
+                                "copy-quarantine-command",
+                                notice_text("Copy command", "复制命令"),
+                            )
+                                .style(ButtonStyle::OutlinedGhost)
+                                .size(ButtonSize::Compact)
+                                .on_click(|_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        CLEAR_QUARANTINE_COMMAND.to_string(),
+                                    ));
+                                }),
+                        ),
+                )
+                .child(
+                    Label::new(notice_text(
+                        "Alternatively, open System Settings → Privacy & Security and click Open Anyway.",
+                        "也可以打开「系统设置 → 隐私与安全性」，点击「仍要打开」。",
+                    ))
+                    .color(Color::Muted),
+                )
+                .child(
+                    Label::new(notice_text(
+                        "Verify the SHA-256 checksum from the release page before running it.",
+                        "运行前请核对 release 页面上的 SHA-256 校验值。",
+                    ))
+                    .color(Color::Muted),
+                ),
+        )
+}
+
 pub(crate) fn render_basics_page(cx: &mut App) -> impl IntoElement {
     let mut tab_index = 0;
 
@@ -426,6 +496,13 @@ pub(crate) fn render_basics_page(cx: &mut App) -> impl IntoElement {
         .child(render_theme_section(&mut tab_index, cx))
         .child(render_base_keymap_section(&mut tab_index, cx))
         .child(render_import_settings_section(&mut tab_index, cx));
+
+    #[cfg(target_os = "macos")]
+    let page = if crate::SHOW_QUARANTINE_NOTICE.load(std::sync::atomic::Ordering::Relaxed) {
+        page.child(render_macos_quarantine_notice())
+    } else {
+        page
+    };
 
     #[cfg(target_os = "macos")]
     let page = page.child(render_install_cli_section(&mut tab_index));
