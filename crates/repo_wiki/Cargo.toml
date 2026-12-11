@@ -42,5 +42,9 @@ languages = { workspace = true, features = ["test-support"] }
 project = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 tree-sitter-cpp.workspace = true
+tree-sitter-json.workspace = true
+tree-sitter-md.workspace = true
 tree-sitter-rust.workspace = true
+tree-sitter-typescript.workspace = true
+tree-sitter-yaml.workspace = true
 workspace = { workspace = true, features = ["test-support"] }
