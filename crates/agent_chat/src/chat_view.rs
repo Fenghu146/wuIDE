@@ -205,6 +205,8 @@ pub struct ChatView {
     _background_tick: Task<()>,
     search: search::SearchState,
     outline_hover: Option<usize>,
+    timeline_hover: Option<usize>,
+    timeline_selection: Option<usize>,
     expanded_work: HashSet<usize>,
     todo_panel: todo_panel::TodoPanelState,
     known_paths: HashMap<std::path::PathBuf, links::PathState>,
@@ -390,6 +392,8 @@ impl ChatView {
             _background_tick: Task::ready(()),
             search: Default::default(),
             outline_hover: None,
+            timeline_hover: None,
+            timeline_selection: None,
             expanded_work: HashSet::default(),
             todo_panel: Default::default(),
             known_paths: HashMap::default(),
@@ -3614,6 +3618,7 @@ impl ChatView {
                 this.child(self.render_scroll_button(cx))
             })
             .children(self.render_outline(cx))
+            .children(self.render_timeline(cx))
     }
 
     fn render_subagent(&self, cx: &Context<Self>) -> impl IntoElement {

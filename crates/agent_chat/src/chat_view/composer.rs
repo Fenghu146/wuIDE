@@ -436,6 +436,29 @@ impl ChatView {
                         .attach(Anchor::TopRight)
                         .offset(point(px(0.), px(-6.))),
                     )
+                    .child(
+                        Chip::new("agent-snapshot-now", 6., t!("Snapshot now"))
+                            .hover_background(ring_hover)
+                            .tooltip(t!("Save a context snapshot"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let active_files: Vec<String> = this
+                                    .project
+                                    .read(cx)
+                                    .opened_buffers(cx)
+                                    .iter()
+                                    .filter_map(|buffer| {
+                                        buffer
+                                            .read(cx)
+                                            .file()
+                                            .map(|file| file.path().to_string())
+                                    })
+                                    .take(40)
+                                    .collect();
+                                this.session.update(cx, |session, cx| {
+                                    session.capture_snapshot_now(active_files, cx)
+                                });
+                            })),
+                    )
                     .children(self.render_move_to_panel(cx)),
             )
     }

@@ -277,5 +277,19 @@
   "Group by Project": "按项目分组",
   "Rename with AI": "智能命名",
   "Show All Projects": "显示所有项目",
-  "{count} chats were archived automatically": "{count} 条对话已自动归档"
+  "{count} chats were archived automatically": "{count} 条对话已自动归档",
+  "{input} in / {output} out": "输入 {input} / 输出 {output}",
+  "Active files": "活动文件",
+  "Automatic compaction": "自动压缩",
+  "Before: {tokens} tokens": "压缩前：{tokens} 个 token",
+  "Branch": "分支",
+  "Compacted here": "在此压缩",
+  "Context snapshot": "上下文快照",
+  "Context snapshot saved.": "已保存上下文快照。",
+  "Kept": "保留内容",
+  "Manual compaction": "手动压缩",
+  "Now: {tokens} tokens": "当前：{tokens} 个 token",
+  "Save a context snapshot": "保存上下文快照",
+  "Snapshot now": "保存快照",
+  "Snapshot recorded here": "在此记录快照"
 }
