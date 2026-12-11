@@ -734,12 +734,23 @@ impl AgentPanel {
             .anchor(gpui::Anchor::TopRight)
             .menu(move |window, cx| {
                 let workspace = workspace.clone();
-                let agents = AgentChatSettings::get_global(cx).agents().to_vec();
+                let settings = AgentChatSettings::get_global(cx);
+                let agents = settings.agents().to_vec();
+                let deepseek_key_configured = settings.has_deepseek_api_key();
                 Some(ContextMenu::build(window, cx, move |menu, _, _| {
                     let menu = agents.into_iter().fold(menu, |menu, kind| {
                         let workspace = workspace.clone();
+                        let label = if kind == AgentKind::DeepSeek && !deepseek_key_configured {
+                            SharedString::from(format!(
+                                "{} ({})",
+                                kind.label(),
+                                t!("missing API key")
+                            ))
+                        } else {
+                            kind.label().into()
+                        };
                         menu.entry(
-                            kind.label(),
+                            label,
                             Some(new_chat_action(kind)),
                             move |window, cx| {
                                 workspace

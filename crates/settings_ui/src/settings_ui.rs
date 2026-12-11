@@ -422,6 +422,7 @@ struct SettingsFieldMetadata {
     display_clear_button: bool,
     confirm_on_focus_out: bool,
     treat_missing_text_as_empty: bool,
+    masked: bool,
 }
 
 pub fn init(cx: &mut App) {
@@ -4631,6 +4632,9 @@ fn render_text_field<T: From<String> + Into<String> + AsRef<str> + Clone>(
             metadata.is_some_and(|metadata| metadata.confirm_on_focus_out),
             |editor| editor.confirm_on_focus_out(),
         )
+        .when(metadata.is_some_and(|metadata| metadata.masked), |editor| {
+            editor.masked()
+        })
         .on_confirm({
             move |new_text, window, cx| {
                 update_settings_file(file.clone(), window, cx, move |settings, app| {

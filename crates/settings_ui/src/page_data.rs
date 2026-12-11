@@ -8195,7 +8195,7 @@ fn agent_chat_page() -> SettingsPage {
         ]
     }
 
-    fn agents_section() -> [SettingsPageItem; 7] {
+    fn agents_section() -> [SettingsPageItem; 8] {
         [
             SettingsPageItem::SectionHeader(n!("Agents")),
             SettingsPageItem::SettingItem(SettingItem {
@@ -8336,6 +8336,33 @@ fn agent_chat_page() -> SettingsPage {
                     },
                 }),
                 metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("DeepSeek API Key"),
+                description: n!(
+                    "API key for the built-in DeepSeek agent. When set, it takes precedence over the DEEPSEEK_API_KEY environment variable. Leave empty to use the environment or dsh-acp's --api-key flag."
+                ),
+                field: Box::new(SettingField {
+                    json_path: Some("agent_chat.deepseek_api_key"),
+                    pick: |settings_content| {
+                        settings_content
+                            .agent_chat
+                            .as_ref()?
+                            .deepseek_api_key
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .agent_chat
+                            .get_or_insert_default()
+                            .deepseek_api_key = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    masked: true,
+                    ..Default::default()
+                })),
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {

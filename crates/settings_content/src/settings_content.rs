@@ -1143,6 +1143,11 @@ pub struct AgentChatSettingsContent {
     pub default_permission: Option<AgentChatDefaultPermissionContent>,
     /// Which agents appear in the new chat menu and in Continue Saved Chat.
     pub agents: Option<AgentChatAgentsContent>,
+    /// API key for the built-in DeepSeek agent. When empty, WuIDE uses the `DEEPSEEK_API_KEY`
+    /// environment variable, and the agent's own `--api-key` flag remains available.
+    ///
+    /// Default: ""
+    pub deepseek_api_key: Option<String>,
     /// What a message sent while the agent is working does.
     ///
     /// Default: "queue"

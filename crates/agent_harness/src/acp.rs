@@ -314,6 +314,7 @@ impl Harness for AcpHarness {
         let launch = self.resolve_launch(&session_roots(Path::new(&request.cwd)))?;
         let (event_tx, event_rx) = mpsc::channel::<Result<AgentEvent, HarnessError>>(256);
         let harness_id = self.preset.id;
+        let deepseek_api_key = request.deepseek_api_key.clone();
         let interrupt_grace = self.interrupt_grace;
         let kill_grace = self.kill_grace;
         tokio::spawn(async move {
@@ -323,6 +324,7 @@ impl Harness for AcpHarness {
                 controls,
                 event_tx,
                 harness_id,
+                deepseek_api_key,
                 interrupt_grace,
                 kill_grace,
             )
@@ -491,6 +493,7 @@ async fn drive(
     controls: crate::RunControls,
     events: EventSender,
     harness_id: HarnessId,
+    deepseek_api_key: Option<String>,
     interrupt_grace: Duration,
     kill_grace: Duration,
 ) {
@@ -500,6 +503,7 @@ async fn drive(
         controls,
         &events,
         harness_id,
+        deepseek_api_key,
         interrupt_grace,
         kill_grace,
     )
@@ -1309,6 +1313,7 @@ async fn drive_inner(
     controls: crate::RunControls,
     events: &EventSender,
     harness_id: HarnessId,
+    deepseek_api_key: Option<String>,
     interrupt_grace: Duration,
     kill_grace: Duration,
 ) -> Result<(), HarnessError> {
@@ -1333,6 +1338,14 @@ async fn drive_inner(
             paths.extend(std::env::split_paths(&existing));
         }
         command.env("PATH", std::env::join_paths(paths).unwrap_or_default());
+    }
+    // The in-app setting outranks an inherited DEEPSEEK_API_KEY. When it is empty the
+    // child keeps the environment it inherited, so scripted runs still work and
+    // dsh-acp's own --api-key flag stays available.
+    if harness_id == HarnessId::Dsh
+        && let Some(api_key) = deepseek_api_key.filter(|key| !key.trim().is_empty())
+    {
+        command.env("DEEPSEEK_API_KEY", api_key);
     }
     // pi-acp resolves the `pi` executable itself; give it an absolute path so it
     // works when `pi` lives in our bundled node_modules instead of the machine.

@@ -19,6 +19,7 @@
   "A static icon theme selection, represented by a single icon theme name.": "静态图标主题选择，用单个图标主题名称表示。",
   "A static theme selection, represented by a single theme name.": "静态主题选择，用单个主题名称表示。",
   "A vertical bar": "一条竖线",
+  "API key for the built-in DeepSeek agent. When empty, WuIDE uses the `DEEPSEEK_API_KEY`\nenvironment variable, and the agent's own `--api-key` flag remains available.\n\nDefault: \"\"": "内置 DeepSeek 智能体的 API 密钥。留空时 WuIDE 使用 `DEEPSEEK_API_KEY` 环境变量，智能体自身的 `--api-key` 参数仍然可用。\n\n默认值：\"\"",
   "Activates the python virtual environment, if one is found, in the\nterminal's working directory (as resolved by the working_directory\nsetting). Set this to \"off\" to disable this behavior.\n\nDefault: on": "如果在终端的工作目录（由 working_directory 设置决定）中找到 Python 虚拟环境，则激活它。设为 \"off\" 可停用此行为。\n\n默认值：on",
   "Active pane styling settings.": "活动窗格的样式设置。",
   "Added version control color.": "版本控制中“已添加”的颜色。",

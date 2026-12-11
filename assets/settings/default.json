@@ -142,6 +142,8 @@
       "dsh": true,
       "pi": true,
     },
+    // DeepSeek API key. When empty, DEEPSEEK_API_KEY from the environment is used.
+    "deepseek_api_key": null,
     // "queue" waits for the agent to finish; "steer" sends the message right away.
     "while_working": "queue",
     "confirm_quit_while_working": true,
