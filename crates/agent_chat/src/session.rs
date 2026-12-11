@@ -12,7 +12,7 @@ use i18n::{n, t};
 use language::LanguageRegistry;
 use markdown::Markdown;
 use serde::{Deserialize, Serialize};
-use settings::Settings as _;
+use settings::{AutoCompactMode, Settings as _};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -365,15 +365,92 @@ pub struct RunSettings {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CompactMode {
+    Off,
+    Conservative,
+    #[default]
+    Balanced,
+    Aggressive,
+    Custom,
+}
+
+/// Declaration order is the retention priority: earlier kinds survive
+/// truncation first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum RetainedKind {
+    Task,
+    CodeEdit,
+    Diagnostic,
+    RecentTurn,
+    ToolOutput,
+    RepoMapDigest,
+    #[default]
+    Other,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetainedItem {
+    pub kind: RetainedKind,
+    pub summary: String,
+}
+
+const MAX_RETAINED_ITEMS: usize = 12;
+const MAX_SUMMARY_CHARS: usize = 120;
+const MAX_ACTIVE_FILES: usize = 40;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ContextSnapshot {
     pub tokens: Option<u64>,
     pub window: Option<u64>,
+    #[serde(default)]
+    pub compact_mode: Option<CompactMode>,
+    /// Fraction of the context window at which compaction was triggered.
+    #[serde(default)]
+    pub trigger_fraction: Option<f32>,
+    #[serde(default)]
+    pub manual: bool,
+    #[serde(default)]
+    pub before_tokens: Option<u64>,
+    #[serde(default)]
+    pub retained: Vec<RetainedItem>,
+    /// Files open or edited when the snapshot was taken.
+    #[serde(default)]
+    pub active_files: Vec<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub captured_at: i64,
 }
 
 impl ContextSnapshot {
-    pub fn fraction(self) -> Option<f64> {
+    pub fn fraction(&self) -> Option<f64> {
         Some(self.tokens? as f64 / self.window.filter(|window| *window > 0)? as f64)
     }
+
+    /// A snapshot without detail fields, kept so a timeline still shows that a
+    /// compaction happened without growing metadata without bound.
+    pub fn to_tombstone(self) -> Self {
+        Self {
+            tokens: self.tokens,
+            window: self.window,
+            before_tokens: self.before_tokens,
+            manual: self.manual,
+            captured_at: self.captured_at,
+            ..Default::default()
+        }
+    }
+}
+
+/// Truncate a snapshot to its bounded form before it reaches disk. Keeps the
+/// highest-value retained items first, newest within a kind.
+pub fn bounded_snapshot(mut snapshot: ContextSnapshot) -> ContextSnapshot {
+    snapshot.retained.sort_by_key(|item| item.kind);
+    snapshot.retained.truncate(MAX_RETAINED_ITEMS);
+    for item in &mut snapshot.retained {
+        item.summary.truncate(MAX_SUMMARY_CHARS);
+    }
+    snapshot.active_files.truncate(MAX_ACTIVE_FILES);
+    snapshot
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1027,6 +1104,7 @@ pub struct AgentSession {
     subagents: HashMap<String, Subagent>,
     working: bool,
     compacting: bool,
+    pending_retained: Vec<RetainedItem>,
     background_tasks: Vec<BackgroundTask>,
     known_tasks: HashMap<String, BackgroundTask>,
     run: Option<ActiveRun>,
@@ -1093,6 +1171,7 @@ impl AgentSession {
             subagents,
             working: false,
             compacting: false,
+            pending_retained: Vec::new(),
             background_tasks: Vec::new(),
             known_tasks: HashMap::default(),
             run: None,
@@ -1195,11 +1274,25 @@ impl AgentSession {
     }
 
     fn auto_compact_tokens(&self, cx: &App) -> Option<u64> {
-        let limit = AgentChatSettings::get_global(cx).auto_compact_tokens?;
-        let window = self.metadata.context.and_then(|context| context.window);
-        Some(match (self.metadata.kind, window) {
-            // Codex may not cap the limit at its context window, and would then never compact.
-            (AgentKind::Codex, Some(window)) if window > 0 => limit.min(window * 9 / 10),
+        let settings = AgentChatSettings::get_global(cx);
+        let limit = settings.auto_compact_tokens?;
+        let window = self
+            .metadata
+            .context
+            .as_ref()
+            .and_then(|context| context.window);
+        // The level is a fraction of the agent's real window so a 200K default
+        // does not misconfigure a 1M-window model. Custom keeps the absolute
+        // setting; the other levels are capped by it as a safety net.
+        let threshold = match settings.auto_compact_mode {
+            AutoCompactMode::Conservative => window.map(|window| window * 85 / 100),
+            AutoCompactMode::Balanced => window.map(|window| window * 75 / 100),
+            AutoCompactMode::Aggressive => window.map(|window| window * 50 / 100),
+            AutoCompactMode::Custom => None,
+        };
+        Some(match (self.metadata.kind, threshold) {
+            (AgentKind::Codex, Some(threshold)) if threshold > 0 => limit.min(threshold),
+            (_, Some(threshold)) if threshold > 0 => limit.min(threshold),
             _ => limit,
         })
     }
@@ -1242,7 +1335,7 @@ impl AgentSession {
     }
 
     pub fn context(&self) -> Option<ContextSnapshot> {
-        self.metadata.context
+        self.metadata.context.clone()
     }
 
     /// Model and effort are launch flags: a change takes effect by resuming in a new process.
@@ -2093,6 +2186,20 @@ impl AgentSession {
             AgentEvent::Compacting { active } => {
                 if active {
                     self.resume_working();
+                    let settings = AgentChatSettings::get_global(cx);
+                    let snapshot = self.metadata.context.get_or_insert_default();
+                    snapshot.compact_mode = Some(match settings.auto_compact_mode {
+                        AutoCompactMode::Conservative => CompactMode::Conservative,
+                        AutoCompactMode::Balanced => CompactMode::Balanced,
+                        AutoCompactMode::Aggressive => CompactMode::Aggressive,
+                        AutoCompactMode::Custom => CompactMode::Custom,
+                    });
+                    snapshot.trigger_fraction = match settings.auto_compact_mode {
+                        AutoCompactMode::Conservative => Some(0.85_f32),
+                        AutoCompactMode::Balanced => Some(0.75_f32),
+                        AutoCompactMode::Aggressive => Some(0.5_f32),
+                        AutoCompactMode::Custom => None,
+                    };
                 }
                 self.compacting = active;
             }
@@ -2167,23 +2274,29 @@ impl AgentSession {
                 if manual && self.metadata.kind == AgentKind::Claude {
                     self.restart_on_next_send = true;
                 }
-                let mut context = self.metadata.context.unwrap_or_default();
-                if context.tokens != tokens {
-                    context.tokens = tokens;
-                    self.metadata.context = Some(context);
-                    self.save_metadata(cx);
+                let mut context = self.metadata.context.take().unwrap_or_default();
+                context.before_tokens = context.tokens;
+                context.manual = manual;
+                context.captured_at = now();
+                if context.retained.is_empty() {
+                    context.retained = std::mem::take(&mut self.pending_retained);
                 }
+                if tokens.is_some() {
+                    context.tokens = tokens;
+                }
+                self.metadata.context = Some(bounded_snapshot(context));
+                self.save_metadata(cx);
                 self.push_notice(n!("Context compacted.").into(), false, cx);
             }
             AgentEvent::ContextUsage { tokens, window } => {
-                let mut context = self.metadata.context.unwrap_or_default();
+                let mut context = self.metadata.context.take().unwrap_or_default();
                 if tokens.is_some() {
                     context.tokens = tokens;
                 }
                 if let Some(window) = window.filter(|window| *window > 0) {
                     context.window = Some(window);
                 }
-                if self.metadata.context != Some(context) {
+                if self.metadata.context.as_ref() != Some(&context) {
                     self.metadata.context = Some(context);
                     self.save_metadata(cx);
                 }
@@ -2730,6 +2843,41 @@ struct GlobalAgentStore(Entity<AgentStore>);
 impl Global for GlobalAgentStore {}
 
 impl EventEmitter<StoreEvent> for AgentStore {}
+
+const MAX_METADATA_BYTES_PER_SESSION: u64 = 256 * 1024;
+const MAX_TOTAL_METADATA_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Sessions eligible for metadata cleanup: archived long enough ago, never
+/// pinned, and not a fork source. Active chats and their data are never
+/// touched. Sorted oldest first so the caller can delete until under budget.
+fn metadata_cleanup_candidates(
+    sessions: &[(SessionMetadata, u64)],
+    now_seconds: i64,
+    retention_days: u32,
+    clean_after_bytes: u64,
+) -> Vec<String> {
+    let cutoff = now_seconds - i64::from(retention_days.max(1)) * 86_400;
+    let total: u64 = sessions.iter().map(|(_, bytes)| *bytes).sum();
+    if total <= clean_after_bytes {
+        return Vec::new();
+    }
+    let fork_sources: HashSet<&str> = sessions
+        .iter()
+        .filter_map(|(metadata, _)| metadata.fork_source.as_deref())
+        .collect();
+    let mut candidates: Vec<(i64, String)> = sessions
+        .iter()
+        .filter(|(metadata, bytes)| {
+            metadata.archived_at.is_some_and(|archived| archived <= cutoff)
+                && !metadata.pinned
+                && *bytes <= MAX_METADATA_BYTES_PER_SESSION
+                && !fork_sources.contains(metadata.id.as_str())
+        })
+        .map(|(metadata, _)| (metadata.updated_at, metadata.id.clone()))
+        .collect();
+    candidates.sort_by_key(|(updated, _)| *updated);
+    candidates.into_iter().map(|(_, id)| id).collect()
+}
 
 /// The chats the time rule archives: nothing written in for `days`, not pinned,
 /// named, or in use, and only while the list is long enough to need tidying.
@@ -4378,6 +4526,36 @@ fn load_all_metadata(directory: &Path) -> Result<Vec<SessionMetadata>> {
             sessions.push(metadata);
         }
     }
+    // Bound chat metadata: when the total is over budget, drop only old,
+    // archived, unpinned chats that no fork refers to. Active chats are never
+    // removed. The same function is unit-tested for those exclusions.
+    let with_sizes: Vec<(SessionMetadata, u64)> = sessions
+        .iter()
+        .map(|metadata| {
+            let bytes = std::fs::metadata(metadata_path(directory, &metadata.id))
+                .map(|info| info.len())
+                .unwrap_or(0);
+            (metadata.clone(), bytes)
+        })
+        .collect();
+    let candidates = metadata_cleanup_candidates(
+        &with_sizes,
+        now(),
+        30,
+        MAX_TOTAL_METADATA_BYTES,
+    );
+    for id in candidates {
+        let meta_path = metadata_path(directory, &id);
+        let entries_path = entries_path(directory, &id);
+        for path in [meta_path, entries_path] {
+            if let Err(error) = std::fs::remove_file(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                log::warn!("failed to prune chat metadata {}: {error}", path.display());
+            }
+        }
+        sessions.retain(|metadata| metadata.id != id);
+    }
     Ok(sessions)
 }
 
@@ -4385,6 +4563,133 @@ fn load_all_metadata(directory: &Path) -> Result<Vec<SessionMetadata>> {
 pub(crate) mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    #[test]
+    fn bounded_snapshot_truncates_detail_but_keeps_the_numbers() {
+        let retained = (0..40)
+            .map(|_index| RetainedItem {
+                kind: RetainedKind::Other,
+                summary: "x".repeat(200),
+            })
+            .collect();
+        let snapshot = bounded_snapshot(ContextSnapshot {
+            tokens: Some(1_000),
+            window: Some(2_000),
+            captured_at: 42,
+            retained,
+            active_files: (0..100).map(|index| format!("src/{index}.rs")).collect(),
+            ..Default::default()
+        });
+        assert_eq!(snapshot.tokens, Some(1_000));
+        assert_eq!(snapshot.window, Some(2_000));
+        assert_eq!(snapshot.captured_at, 42);
+        assert_eq!(snapshot.retained.len(), MAX_RETAINED_ITEMS);
+        assert!(snapshot.retained.iter().all(|item| item.summary.len() <= MAX_SUMMARY_CHARS));
+        assert_eq!(snapshot.active_files.len(), MAX_ACTIVE_FILES);
+    }
+
+    #[test]
+    fn retained_items_keep_high_value_kinds_first() {
+        let kinds = [
+            RetainedKind::ToolOutput,
+            RetainedKind::Task,
+            RetainedKind::RecentTurn,
+            RetainedKind::CodeEdit,
+        ];
+        let retained = kinds
+            .into_iter()
+            .map(|kind| RetainedItem {
+                kind,
+                summary: String::new(),
+            })
+            .collect();
+        let snapshot = bounded_snapshot(ContextSnapshot {
+            retained,
+            ..Default::default()
+        });
+        assert_eq!(snapshot.retained[0].kind, RetainedKind::Task);
+        assert_eq!(snapshot.retained[1].kind, RetainedKind::CodeEdit);
+    }
+
+    fn new_metadata_for_test() -> SessionMetadata {
+        let mut metadata = SessionMetadata::new(
+            AgentKind::Claude,
+            PathBuf::new(),
+            RunSettings::default(),
+        );
+        metadata.id.clear();
+        metadata
+    }
+
+    #[test]
+    fn metadata_cleanup_only_touches_old_archived_unpinned_unreferenced_chats() {
+        let now = 2_000_000;
+        let day = 86_400;
+        let sessions = vec![
+            (
+                SessionMetadata {
+                    id: "stale".into(),
+                    archived_at: Some(now - 40 * day),
+                    updated_at: now - 40 * day,
+                    ..new_metadata_for_test()
+                },
+                1_000,
+            ),
+            (
+                SessionMetadata {
+                    id: "active".into(),
+                    archived_at: None,
+                    updated_at: now - 100 * day,
+                    ..new_metadata_for_test()
+                },
+                1_000,
+            ),
+            (
+                SessionMetadata {
+                    id: "recent".into(),
+                    archived_at: Some(now - 2 * day),
+                    updated_at: now - 2 * day,
+                    ..new_metadata_for_test()
+                },
+                1_000,
+            ),
+            (
+                SessionMetadata {
+                    id: "pinned".into(),
+                    archived_at: Some(now - 40 * day),
+                    updated_at: now - 40 * day,
+                    pinned: true,
+                    ..new_metadata_for_test()
+                },
+                1_000,
+            ),
+        ];
+        assert!(metadata_cleanup_candidates(&sessions, now, 30, MAX_TOTAL_METADATA_BYTES).is_empty());
+        let candidates = metadata_cleanup_candidates(&sessions, now, 30, 3_000);
+        assert_eq!(candidates, ["stale"]);
+    }
+
+    #[test]
+    fn tombstone_drops_detail_without_losing_the_marker() {
+        let snapshot = ContextSnapshot {
+            tokens: Some(3_000),
+            before_tokens: Some(10_000),
+            manual: true,
+            captured_at: 99,
+            retained: vec![RetainedItem {
+                kind: RetainedKind::CodeEdit,
+                summary: "kept edit".into(),
+            }],
+            ..Default::default()
+        };
+        let tombstone = snapshot.to_tombstone();
+        assert!(tombstone.retained.is_empty());
+        assert!(tombstone.active_files.is_empty());
+        assert_eq!(tombstone.tokens, Some(3_000));
+        assert_eq!(tombstone.before_tokens, Some(10_000));
+        assert!(tombstone.manual);
+        assert_eq!(tombstone.captured_at, 99);
+    }
 
     /// The fake Claude CLI shared with `agent_harness`, built on first use.
     fn fake_claude() -> PathBuf {
@@ -5213,7 +5518,10 @@ pub(crate) mod tests {
             );
             assert!(!session.is_compacting());
             assert!(!session.restart_on_next_send, "auto compaction keeps the process");
-            assert_eq!(session.metadata.context.and_then(|context| context.tokens), None);
+            assert_eq!(
+                session.metadata.context.as_ref().and_then(|context| context.tokens),
+                None
+            );
             session.apply_event(AgentEvent::Compacting { active: true }, cx);
             session.apply_event(
                 AgentEvent::Done {
@@ -6502,7 +6810,7 @@ pub(crate) mod tests {
         session.read_with(cx, |session, _| {
             assert!(!session.is_compacting());
             assert_eq!(
-                session.metadata.context.and_then(|context| context.tokens),
+                session.metadata.context.as_ref().and_then(|context| context.tokens),
                 Some(150)
             );
             let notices: Vec<(&str, bool)> = session

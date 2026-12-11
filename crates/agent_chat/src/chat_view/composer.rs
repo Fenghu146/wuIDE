@@ -368,6 +368,7 @@ impl ChatView {
         let kind = session.kind();
         let context = session.context();
         let context_fraction = context
+            .as_ref()
             .and_then(|context| context.fraction())
             .map(|fraction| fraction as f32);
         let usage_fraction = self
@@ -430,7 +431,7 @@ impl ChatView {
                             )
                             .hover_background(ring_hover),
                         )
-                        .menu(move |_, cx| Some(cx.new(|cx| ContextCard::new(context, cx))))
+                        .menu(move |_, cx| Some(cx.new(|cx| ContextCard::new(context.clone(), cx))))
                         .anchor(Anchor::BottomRight)
                         .attach(Anchor::TopRight)
                         .offset(point(px(0.), px(-6.))),
