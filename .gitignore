@@ -59,5 +59,7 @@ xcuserdata/
 /notes
 .cache
 
-# Bundled Pi runtime for macOS (see FORK.md)
+# Bundled agent runtimes are fetched at build time, not committed (see FORK.md)
 crates/wu/resources/agents/node
+crates/wu/resources/agents/node.exe
+crates/wu/resources/agents/node_modules/

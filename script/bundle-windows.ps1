@@ -46,6 +46,8 @@ if ($Help) {
     Write-Output "  -Architecture, -a Which architecture to build (x86_64 or aarch64)"
     Write-Output "  -Install, -i      Run the installer after building."
     Write-Output "  -Help, -h         Show this help message."
+    Write-Output "The agent runtimes are fetched by default. For an offline build with a local"
+    Write-Output "copy, set WU_USE_COMMITTED_RUNTIMES=1 (or WU_FETCH_RUNTIMES=0) to skip it."
     exit 0
 }
 
@@ -347,10 +349,14 @@ if ($env:WU_REMOTE_SERVER_ONLY) {
 }
 
 Push-Location $workspace
-# The committed runtime tree is the default until issue #12 removes it. With
-# WU_FETCH_RUNTIMES=1 every runtime comes from RUNTIMES.json instead, and is
-# verified before the long build starts.
-if ($env:WU_FETCH_RUNTIMES -eq "1") {
+# The runtime trees are no longer in git, so a bundle fetches and verifies them
+# before the long build starts. Offline builds with a local copy can opt out with
+# WU_USE_COMMITTED_RUNTIMES=1 or WU_FETCH_RUNTIMES=0; PrepareForBundle then throws
+# if a required runtime is missing.
+if ($env:WU_USE_COMMITTED_RUNTIMES -eq "1" -or $env:WU_FETCH_RUNTIMES -eq "0") {
+    Write-Output "Using the local agents tree; skipping the runtime fetch (offline opt-out)"
+}
+else {
     & node "$PSScriptRoot\agent-runtimes.js" fetch --target $target
     & node "$PSScriptRoot\agent-runtimes.js" verify --target $target
 }
