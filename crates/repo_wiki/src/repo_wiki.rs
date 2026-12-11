@@ -7,6 +7,8 @@ mod repo_map_settings;
 pub mod snapshot;
 pub mod symbol_map;
 mod symbol_cache;
+mod symbol_map_build;
+mod symbol_map_render;
 
 pub use repo_map_panel::RepoMapPanel;
 pub use repo_map_settings::{RepoMapMode, RepoMapSettings};
