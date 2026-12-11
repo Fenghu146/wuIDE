@@ -2843,18 +2843,22 @@ mod tests {
 
     #[gpui::test]
     fn a_compact_row_hands_the_trailing_slot_back_to_the_title(cx: &mut gpui::TestAppContext) {
+        use gpui::canvas;
+
         const ROW_WIDTH: f32 = 300.;
         const CORNER_WIDTH: f32 = 40.;
         const GAP: f32 = 4.;
 
         struct RowProbe {
             compact: bool,
+            status_painted: std::rc::Rc<std::cell::RefCell<bool>>,
         }
 
         impl Render for RowProbe {
             fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
                 let row_group = SharedString::from("probe-row");
                 let compact = self.compact;
+                let status_painted = self.status_painted.clone();
                 // The row sits below the pointer's initial position so the
                 // hovered measurement is a real hover, not the state a fresh
                 // window starts in.
@@ -2886,6 +2890,10 @@ mod tests {
                                     .w(px(CORNER_WIDTH))
                                     .h(px(14.))
                                     .debug_selector(|| "probe-corner".into())
+                                    .child(canvas(
+                                        move |_, _, _| {},
+                                        move |_, _, _, _| *status_painted.borrow_mut() = true,
+                                    ))
                                     .into_any_element()
                             }),
                             Some(div().w(px(18.)).h(px(14.)).into_any_element()),
@@ -2894,44 +2902,60 @@ mod tests {
             }
         }
 
-        let title_width = |compact: bool, hovered: bool, cx: &mut gpui::TestAppContext| -> Pixels {
-            let window = cx.open_window(gpui::size(px(ROW_WIDTH), px(120.)), |_, _| RowProbe {
-                compact,
-            });
-            cx.run_until_parked();
-            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
-            if hovered {
-                visual.simulate_mouse_move(
-                    point(px(ROW_WIDTH / 2.), px(60.)),
-                    None,
-                    gpui::Modifiers::default(),
-                );
-                visual.run_until_parked();
-            }
-            visual
-                .debug_bounds("probe-title")
-                .expect("the title should have been rendered")
-                .size
-                .width
-        };
+        let title_width =
+            |compact: bool, hovered: bool, cx: &mut gpui::TestAppContext| -> (Pixels, bool) {
+                let status_painted = std::rc::Rc::new(std::cell::RefCell::new(false));
+                let window = cx.open_window(gpui::size(px(ROW_WIDTH), px(120.)), |_, _| RowProbe {
+                    compact,
+                    status_painted: status_painted.clone(),
+                });
+                cx.run_until_parked();
+                let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+                if hovered {
+                    visual.simulate_mouse_move(
+                        point(px(ROW_WIDTH / 2.), px(60.)),
+                        None,
+                        gpui::Modifiers::default(),
+                    );
+                    visual.run_until_parked();
+                }
+                *status_painted.borrow_mut() = false;
+                visual.update(|window, cx| window.draw(cx).clear(cx));
+                let width = visual
+                    .debug_bounds("probe-title")
+                    .expect("the title should have been rendered")
+                    .size
+                    .width;
+                (width, *status_painted.borrow())
+            };
 
         // A compact row has no status label, so the only thing between the title
         // and the time column would be the hidden pin slot. 1.5.1 spent 18px plus
         // one gap on it, leaving 244px here; the pin is now drawn over the time
         // instead, so the title keeps 22px more.
         let compact_title = px(ROW_WIDTH - COMPACT_TIME_WIDTH - GAP);
-        assert_eq!(title_width(true, false, cx), compact_title);
+        assert_eq!(title_width(true, false, cx).0, compact_title);
         assert_eq!(
-            title_width(true, true, cx),
+            title_width(true, true, cx).0,
             compact_title,
             "the pin overlays the time column, so hovering must not move the title"
         );
         // A non-compact row keeps its status label in flow and the pin covers it.
-        assert_eq!(title_width(false, false, cx), px(ROW_WIDTH - CORNER_WIDTH - GAP));
+        let (expanded_title, expanded_status_painted) = title_width(false, false, cx);
+        assert_eq!(expanded_title, px(ROW_WIDTH - CORNER_WIDTH - GAP));
+        assert!(
+            expanded_status_painted,
+            "the status label must paint on a non-hovered expanded row"
+        );
+        let (hovered_title, hovered_status_painted) = title_width(false, true, cx);
         assert_eq!(
-            title_width(false, true, cx),
+            hovered_title,
             px(ROW_WIDTH - CORNER_WIDTH - GAP),
             "hovering swaps the label for the pin without reflowing the title"
+        );
+        assert!(
+            !hovered_status_painted,
+            "the status label must give way to the pin on hover"
         );
     }
 }

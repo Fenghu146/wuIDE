@@ -551,6 +551,16 @@ fn extended_parse_count() -> usize {
     EXTENDED_PARSES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// How many whole-source parses a streaming entity has run. The tail count
+/// alone cannot tell whether the expensive path is still taken per delta.
+#[cfg(test)]
+static FULL_PARSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+fn full_parse_count() -> usize {
+    FULL_PARSES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The source offset from which a parse may reuse `previous`, or `None` when the
 /// whole text has to be parsed again.
 ///
@@ -1224,15 +1234,19 @@ impl Markdown {
             });
             let (parsed, base) = match extension {
                 Some(parsed) => (parsed, Some(previous)),
-                None => (
-                    parse_markdown_with_options(
-                        &source,
-                        should_parse_html,
-                        should_parse_heading_slugs,
-                        should_parse_metadata_blocks,
-                    ),
-                    None,
-                ),
+                None => {
+                    #[cfg(test)]
+                    FULL_PARSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    (
+                        parse_markdown_with_options(
+                            &source,
+                            should_parse_html,
+                            should_parse_heading_slugs,
+                            should_parse_metadata_blocks,
+                        ),
+                        None,
+                    )
+                }
             };
             let events = parsed.events;
             let language_names = parsed.language_names;
@@ -5102,6 +5116,46 @@ mod tests {
             extended_parse_count() - before > steps / 2,
             "only {} of {steps} parses reused the earlier blocks",
             extended_parse_count() - before
+        );
+    }
+
+    #[gpui::test]
+    fn a_long_answer_uses_fewer_full_parses_than_deltas(cx: &mut TestAppContext) {
+        let mut answer = String::new();
+        for paragraph in 0..24 {
+            answer.push_str(&format!(
+                "Paragraph {paragraph} explains the change and keeps the reader on the point, with `inline code` and **emphasis**.\n\n"
+            ));
+        }
+        answer.push_str("The final paragraph keeps growing, one token at a time.");
+        let markdown = cx.new(|cx| Markdown::new("".into(), None, None, cx));
+        let before = full_parse_count();
+        let (mut streamed, mut deltas) = (String::new(), 0);
+        for end in chunk_boundaries(&answer, 8) {
+            let delta = answer[streamed.len()..end].to_owned();
+            streamed.push_str(&delta);
+            markdown.update(cx, |markdown, cx| markdown.append(&delta, cx));
+            cx.run_until_parked();
+            deltas += 1;
+        }
+
+        let full_parses = full_parse_count() - before;
+        assert!(
+            full_parses < deltas,
+            "{full_parses} full parses for {deltas} deltas"
+        );
+        let (source_text, events) = markdown.read_with(cx, |markdown, _| {
+            (
+                markdown.source().clone(),
+                markdown.parsed_markdown().events().clone(),
+            )
+        });
+        assert_eq!(source_text.as_ref(), answer);
+        let full = full_parse(&answer);
+        assert_eq!(
+            events.as_ref(),
+            full.events.as_ref(),
+            "the streamed answer must end with the events of a full parse"
         );
     }
 
