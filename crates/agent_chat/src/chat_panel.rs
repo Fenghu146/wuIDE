@@ -700,6 +700,11 @@ mod tests {
 
     async fn setup(cx: &mut TestAppContext) -> (Setup, &mut VisualTestContext) {
         cx.update(|cx| {
+            // A fresh in-memory database per test: without it, the shared
+            // fallback database leaks state between tests (e.g. the
+            // opens-in-panel flag one test persists is read back by the
+            // next test's `init`).
+            cx.set_global(db::AppDatabase::test_new());
             workspace::AppState::test(cx);
             editor::init(cx);
             init(cx);
