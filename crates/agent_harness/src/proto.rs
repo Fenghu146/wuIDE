@@ -166,6 +166,10 @@ pub struct RunRequest {
     /// Harness-native session id to copy into a new session; ignored when `resume` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork: Option<String>,
+    /// DeepSeek API key passed to `dsh-acp` through its environment. Empty keeps any
+    /// `DEEPSEEK_API_KEY` already in the environment, which scripted runs rely on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deepseek_api_key: Option<String>,
     /// Absolute image file paths.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<String>,

@@ -1755,6 +1755,7 @@ impl AgentSession {
             permission: settings.permission,
             resume: self.metadata.native_session_id.clone(),
             fork,
+            deepseek_api_key: AgentChatSettings::get_global(cx).deepseek_api_key.clone(),
             mcp_servers: Vec::new(),
             auto_compact_tokens: self.auto_compact_tokens(cx),
             chrome: AgentChatSettings::get_global(cx).claude_in_chrome,
@@ -2358,8 +2359,9 @@ impl AgentSession {
         let harness = self.harness.clone();
         let cwd = self.metadata.cwd.clone();
         let model = self.metadata.settings.model.clone();
+        let deepseek_api_key = AgentChatSettings::get_global(cx).deepseek_api_key.clone();
         let work = spawn_agent_work(cx, async move {
-            commit_message::run_once(kind, harness, model, prompt, cwd).await
+            commit_message::run_once(kind, harness, model, prompt, cwd, deepseek_api_key).await
         });
         cx.spawn(async move |this, cx| {
             let timer = cx.background_executor().timer(SMART_TITLE_TIMEOUT);

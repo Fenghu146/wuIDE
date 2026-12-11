@@ -18,6 +18,7 @@ pub struct SettingsInputField {
     display_confirm_button: bool,
     display_clear_button: bool,
     confirm_on_focus_out: bool,
+    masked: bool,
     aria_label: Option<SharedString>,
     aria_description: Option<SharedString>,
 }
@@ -39,6 +40,7 @@ impl SettingsInputField {
             display_confirm_button: false,
             display_clear_button: false,
             confirm_on_focus_out: false,
+            masked: false,
             aria_label: None,
             aria_description: None,
         }
@@ -77,6 +79,11 @@ impl SettingsInputField {
         self
     }
 
+    pub fn masked(mut self) -> Self {
+        self.masked = true;
+        self
+    }
+
     pub(crate) fn tab_index(mut self, arg: isize) -> Self {
         self.tab_index = Some(arg);
         self
@@ -109,9 +116,11 @@ impl RenderOnce for SettingsInputField {
             let initial_text = self.initial_text.clone();
             let placeholder = self.placeholder;
             let mut confirm = self.confirm.clone();
+            let masked = self.masked;
 
             move |window, cx| {
                 let mut editor = Editor::single_line(window, cx);
+                editor.set_masked(masked, cx);
                 let editor_focus_handle = editor.focus_handle(cx);
                 if let Some(text) = initial_text {
                     editor.set_text(text, window, cx);

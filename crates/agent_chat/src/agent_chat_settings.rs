@@ -27,6 +27,7 @@ pub struct AgentChatSettings {
     pub default_effort: Option<ReasoningLevel>,
     default_permissions: Vec<(AgentKind, PermissionMode)>,
     agents: Vec<AgentKind>,
+    pub deepseek_api_key: Option<String>,
     pub steer_while_working: bool,
     pub confirm_quit_while_working: bool,
     pub prevent_idle_sleep: bool,
@@ -56,6 +57,11 @@ impl AgentChatSettings {
 
     pub fn agents(&self) -> &[AgentKind] {
         &self.agents
+    }
+
+    pub fn has_deepseek_api_key(&self) -> bool {
+        self.deepseek_api_key.is_some()
+            || std::env::var("DEEPSEEK_API_KEY").is_ok_and(|key| !key.trim().is_empty())
     }
 }
 
@@ -122,6 +128,9 @@ impl Settings for AgentChatSettings {
                 ),
             ],
             agents,
+            deepseek_api_key: content
+                .deepseek_api_key
+                .filter(|api_key| !api_key.trim().is_empty()),
             steer_while_working: content.while_working.unwrap_or_default()
                 == AgentChatWhileWorking::Steer,
             confirm_quit_while_working: content.confirm_quit_while_working.unwrap_or(true),

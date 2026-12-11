@@ -79,6 +79,7 @@ pub fn run_prompt_once(
         .collect();
     let env_loaded = crate::session::shell_env_loaded(cx);
     let checks_install = chosen.is_none();
+    let deepseek_api_key = AgentChatSettings::get_global(cx).deepseek_api_key.clone();
     let work = gpui_tokio::Tokio::spawn(cx, async move {
         env_loaded.await;
         let candidate = candidates
@@ -91,8 +92,15 @@ pub fn run_prompt_once(
             Some(model) => Some(model),
             None => small_model(&candidate).await,
         };
-        run_once(candidate.kind, candidate.harness, model, prompt, cwd)
-            .await
+        run_once(
+            candidate.kind,
+            candidate.harness,
+            model,
+            prompt,
+            cwd,
+            deepseek_api_key,
+        )
+        .await
             .map_err(|error| OneShotFailure::Failed(error.to_string()))
     });
     cx.background_spawn(async move {
@@ -135,6 +143,7 @@ pub(crate) async fn run_once(
     model: Option<String>,
     prompt: String,
     cwd: PathBuf,
+    deepseek_api_key: Option<String>,
 ) -> Result<String> {
     let permission = match kind {
         AgentKind::Codex => PermissionMode::ReadOnly,
@@ -155,6 +164,7 @@ pub(crate) async fn run_once(
         permission,
         resume: None,
         fork: None,
+        deepseek_api_key,
         attachments: Vec::new(),
         skills: Vec::new(),
         auto_compact_tokens: None,

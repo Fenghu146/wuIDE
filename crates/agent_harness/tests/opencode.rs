@@ -255,6 +255,7 @@ fn request(prompt: &str) -> RunRequest {
         permission: PermissionMode::FullAccess,
         resume: None,
         fork: None,
+        deepseek_api_key: None,
         attachments: Vec::new(),
         skills: Vec::new(),
         auto_compact_tokens: None,
