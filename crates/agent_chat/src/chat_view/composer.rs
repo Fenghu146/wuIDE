@@ -1,9 +1,11 @@
 use super::*;
 use crate::{
     AgentKind,
-    chat_style::{composer_surface, icon, icon_size_px, tracked_upper},
-    session::AgentUpdateStatus,
+    chat_style::{composer_surface, icon, icon_size_px, popover_card, tracked_upper},
+    session::{AgentUpdateStatus, CompactionContext},
+    usage_rings::menu_heading,
 };
+use gpui::DismissEvent;
 use i18n::t;
 
 const NEW_CHAT_TEXTAREA_MIN: f32 = 76.;
@@ -23,6 +25,126 @@ const QUESTION_COLLAPSE_CHARS: usize = 160;
 const QUESTION_EXPANDED_FRACTION: f32 = 0.4;
 const QUESTION_EXPANDED_FALLBACK: f32 = 280.;
 const QUESTION_OPTIONS_FRACTION: f32 = 0.3;
+const COMPACT_CARD_WIDTH: f32 = 360.;
+const COMPACT_DIGEST_CHARS: usize = 400;
+
+/// The "Compact now…" popover. Its input starts with IDE-only context, which
+/// the user can edit before the command is sent through the session.
+pub(super) struct CompactNowCard {
+    session: Entity<AgentSession>,
+    context: CompactionContext,
+    instructions: Entity<Editor>,
+    default_instructions: String,
+    focus_handle: FocusHandle,
+    _digest: Task<()>,
+}
+
+impl CompactNowCard {
+    pub(super) fn new(
+        session: Entity<AgentSession>,
+        project: Entity<Project>,
+        context: CompactionContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let default_instructions = context.instructions();
+        let instructions = cx.new(|cx| {
+            let mut editor = Editor::auto_height(3, 10, window, cx);
+            editor.set_text(default_instructions.as_str(), window, cx);
+            editor.set_placeholder_text(&t!("Describe what to keep (optional)"), window, cx);
+            editor.set_text_style_refinement(TextStyleRefinement {
+                font_size: Some(ui(12.).into()),
+                line_height: Some(ui(18.).into()),
+                ..Default::default()
+            });
+            editor
+        });
+        let digest = repo_wiki::injects_digest(cx).then(|| {
+            let map = repo_wiki::symbol_map::symbol_map_task(project, cx);
+            cx.spawn_in(window, async move |this, cx| {
+                let map = map.await;
+                if map.ranked().count() == 0 {
+                    return;
+                }
+                let digest = map.to_digest(6, 3, COMPACT_DIGEST_CHARS);
+                this.update_in(cx, |this, window, cx| this.attach_digest(digest, window, cx))
+                    .log_err();
+            })
+        });
+        Self {
+            session,
+            context,
+            instructions,
+            default_instructions,
+            focus_handle: cx.focus_handle(),
+            _digest: digest.unwrap_or_else(|| Task::ready(())),
+        }
+    }
+
+    fn attach_digest(&mut self, digest: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.instructions.read(cx).text(cx) == self.default_instructions {
+            let updated = self.context.clone().with_digest(digest.clone()).instructions();
+            self.default_instructions = updated.clone();
+            self.instructions
+                .update(cx, |editor, cx| editor.set_text(updated.as_str(), window, cx));
+        }
+        self.context.repo_digest = Some(digest);
+    }
+}
+
+impl EventEmitter<DismissEvent> for CompactNowCard {}
+
+impl Focusable for CompactNowCard {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for CompactNowCard {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        popover_card(cx)
+            .key_context("menu")
+            .track_focus(&self.focus_handle)
+            .w(px(COMPACT_CARD_WIDTH))
+            .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
+            .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
+            .child(menu_heading(&t!("Compact context"), cx))
+            .child(
+                div()
+                    .px(px(8.))
+                    .pb(px(6.))
+                    .text_size(px(11.))
+                    .line_height(px(16.))
+                    .text_color(colors.text_muted)
+                    .child(t!("Edit the instructions sent with /compact. Open files, the current task and diagnostics are added by default.")),
+            )
+            .child(div().px(px(8.)).pb(px(8.)).child(self.instructions.clone()))
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap(px(6.))
+                    .px(px(8.))
+                    .pb(px(8.))
+                    .child(
+                        Button::new("compact-cancel", t!("Cancel"))
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
+                    )
+                    .child(
+                        Button::new("compact-confirm", t!("Compact"))
+                            .style(ButtonStyle::Filled)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let instructions = this.instructions.read(cx).text(cx);
+                                let context = this.context.clone();
+                                this.session.update(cx, |session, cx| {
+                                    session.compact_now(instructions, context, cx)
+                                });
+                                cx.emit(DismissEvent);
+                            })),
+                    ),
+            )
+    }
+}
 
 pub(super) fn tray_surface(cx: &App) -> gpui::Div {
     div()
@@ -431,7 +553,42 @@ impl ChatView {
                             )
                             .hover_background(ring_hover),
                         )
-                        .menu(move |_, cx| Some(cx.new(|cx| ContextCard::new(context.clone(), cx))))
+                        .menu({
+                            let session = self.session.clone();
+                            move |_, cx| {
+                                Some(cx.new(|cx| ContextCard::with_session(session.clone(), cx)))
+                            }
+                        })
+                        .anchor(Anchor::BottomRight)
+                        .attach(Anchor::TopRight)
+                        .offset(point(px(0.), px(-6.))),
+                    )
+                    .child(
+                        PopoverMenu::new(SharedString::from(format!(
+                            "agent-compact-now-{}",
+                            cx.entity_id()
+                        )))
+                        .trigger(
+                            Chip::new("agent-compact-now", 6., t!("Compact now…"))
+                                .hover_background(ring_hover)
+                                .tooltip(t!("Compact this chat with IDE context")),
+                        )
+                        .menu({
+                            let session = self.session.clone();
+                            let project = self.project.clone();
+                            let context = self.compaction_context(cx);
+                            move |window, cx| {
+                                Some(cx.new(|cx| {
+                                    CompactNowCard::new(
+                                        session.clone(),
+                                        project.clone(),
+                                        context.clone(),
+                                        window,
+                                        cx,
+                                    )
+                                }))
+                            }
+                        })
                         .anchor(Anchor::BottomRight)
                         .attach(Anchor::TopRight)
                         .offset(point(px(0.), px(-6.))),
@@ -441,19 +598,7 @@ impl ChatView {
                             .hover_background(ring_hover)
                             .tooltip(t!("Save a context snapshot"))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                let active_files: Vec<String> = this
-                                    .project
-                                    .read(cx)
-                                    .opened_buffers(cx)
-                                    .iter()
-                                    .filter_map(|buffer| {
-                                        buffer
-                                            .read(cx)
-                                            .file()
-                                            .map(|file| file.path().to_string())
-                                    })
-                                    .take(40)
-                                    .collect();
+                                let active_files = this.active_open_files(cx);
                                 this.session.update(cx, |session, cx| {
                                     session.capture_snapshot_now(active_files, cx)
                                 });
