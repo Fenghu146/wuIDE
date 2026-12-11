@@ -86,9 +86,9 @@ WuIDE 不做统计上报、不发崩溃报告、不采集使用遥测。它确�
 
 WuIDE 的构建方式和 Zed 一样。请看 [Zed 开发文档](https://zed.dev/docs/development)、[FORK.md](./FORK.md) 里分叉相关的打包说明（内置智能体运行时、图标与打包脚本），以及 [SYNC.md](./SYNC.md) 里跟进上游的方式。
 
-## 许可证
+## 许可证与源码获取
 
-WuIDE 以 **GPL-3.0-or-later** 分发，标注的部分采用 Apache-2.0。请看 [LICENSE-GPL](./LICENSE-GPL)、[LICENSE-APACHE](./LICENSE-APACHE)，以及 [NOTICE](./NOTICE) 里本分叉保留的上游署名。
+WuIDE 以 **GPL-3.0-or-later** 分发，标注的部分采用 Apache-2.0。根目录的 [LICENSE](./LICENSE) 明确列出这两者；全文见 [LICENSE-GPL](./LICENSE-GPL) 与 [LICENSE-APACHE](./LICENSE-APACHE)，[NOTICE](./NOTICE) 记录本分叉保留的上游署名。自动生成的 [THIRD-PARTY-NOTICES.txt](./THIRD-PARTY-NOTICES.txt) 汇总了 Rust 依赖、主题与图标的许可证。
 
 随包分发的第三方运行时各有自己的许可证，会一起附带：
 
@@ -97,7 +97,7 @@ WuIDE 以 **GPL-3.0-or-later** 分发，标注的部分采用 Apache-2.0。请�
 - `pi-acp` —— MIT
 - `@earendil-works/pi-coding-agent` —— MIT
 
-这是 GPL 软件，所以拿到你构建产物的人有权获得对应源码。对应源码就是本仓库在发行 tag 上的代码——分享构建产物时，请把 tag 一起告诉对方。
+这是个人分叉，不是上游发行版。由于代码采用 GPL，拿到你构建产物的人有权获得对应源码。对应源码就是本仓库在发行 tag 上的代码——不另外保留源码——分享构建产物时，请把 tag 一起告诉对方。
 
 ## 致谢
 
