@@ -6,15 +6,13 @@
 
 | 项目 | 值 |
 | --- | --- |
-| 共同祖先 | `41b71ce4`（2026-11-11，上游 `Bump to 1.2.2`） |
-| 上游领先 | 0 个 commit —— 已同步到上游最新 |
-| 本分叉领先 | 43 个 commit（不含本文档自身的修订） |
+| 上次合并的上游基线 | `41b71ce4`（2026-11-11，上游 `Bump to 1.2.2`） |
+| 上游现状（2026-12-11 检查） | `main` 已到 `6277fa1e`（`Bump to 1.8.0`），自上次合并后有大量新 commit，尚未跟进 |
+| 本分叉版本 | 1.5.2（2026-12-11） |
 | 同步标记 | `sync/upstream-41b71ce4`（上一次是 `sync/upstream-12c1985`） |
 | `upstream` remote | 已配置（2026-11-12） |
 
-最近一次合并：2026-11-12，把上游 9 个 commit 合入，冲突 4 个文件。
-
-2026-11-12 再次检查：上游 `main` 仍然停在 `41b71ce4`，没有新 commit，无需合并。
+最近一次合并：2026-11-12，把上游 9 个 commit 合入，冲突 4 个文件。此后没有再合并上游；下一次跟进跨度较大（上游 1.2.2 → 1.8.0），应单独排期，先跑 `script/sync-upstream --fetch` 看冲突面，不要顺手合并。
 
 查看实时状态：
 
@@ -38,7 +36,7 @@ git merge upstream/main
 git tag -a sync/upstream-$(git rev-parse --short upstream/main) -m 'Merged upstream'
 ```
 
-用 `merge` 不要用 `rebase`：分叉已经 32 个 commit，rebase 会重写历史，出事时看不出边界，也失去 `sync/*` 标记的对照意义。
+用 `merge` 不要用 `rebase`：分叉已经有大量 commit，rebase 会重写历史，出事时看不出边界，也失去 `sync/*` 标记的对照意义。
 
 ## 冲突高发区
 
@@ -143,7 +141,7 @@ cargo check                        # 让 Cargo 重新解析
 
 ### `crates/wu/Cargo.toml` 与 `Cargo.lock`
 
-只冲突 `version` 那一行。**保留本分叉的版本号**（当前 `1.3.2`）。本分叉版本线已经越过上游（`1.2.2`），取上游会让版本倒退，`release.yml` 的 tag 校验也会对不上。
+只冲突 `version` 那一行。**保留本分叉的版本号**（当前 `1.5.2`）。两条版本线互不对应（上游已到 `1.8.0`），取上游会让本分叉的版本跳变，`release.yml` 的 tag 校验也会对不上。
 
 `Cargo.lock` 其余部分让 Cargo 重新解析：
 
@@ -224,9 +222,9 @@ fn agent_logo(kind: AgentKind) -> IconName {
 
 ## 版本号
 
-本分叉的版本号（`crates/wu/Cargo.toml`）目前是 `1.3.2`，上游是 `1.2.2`。两条线已经交叉，所以**不要用版本号判断谁新**——用上面的 `script/sync-upstream` 和 `sync/*` 标记。
+本分叉的版本号（`crates/wu/Cargo.toml`）目前是 `1.5.2`，上游是 `1.8.0`（2026-12-11）。两条线互不对应，所以**不要用版本号判断谁新**——用上面的 `script/sync-upstream` 和 `sync/*` 标记。
 
-版本号也**不能**加 build metadata（`1.3.2+wu.1`）：Windows 安装器的 `VersionInfoVersion` 要求纯数字 `x.y.z.w`，加了会让打包失败。要区分分叉，用 git tag 而不是 crate 版本。
+版本号也**不能**加 build metadata（`1.5.2+wu.1`）：Windows 安装器的 `VersionInfoVersion` 要求纯数字 `x.y.z.w`，加了会让打包失败。要区分分叉，用 git tag 而不是 crate 版本。
 
 发版时用 `v<version>` 打 tag，`release.yml` 会校验 tag 与 `crates/wu/Cargo.toml` 一致，并检查 `.github/release/CHANGELOG.md` 里有对应条目。
 
