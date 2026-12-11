@@ -42,7 +42,7 @@ use agent_harness::{DoneStatus, ToolCall, UserInputAnswer, UserInputQuestion, vi
 /// repository cannot stall the editor behind a huge string.
 const MAX_CONTEXT_COMMAND_CHARS: usize = 12_000;
 use i18n::{t, tc};
-use settings::{AgentChatSendKey, Settings as _};
+use settings::{AgentChatSendKey, Settings as _, SettingsStore};
 use gpui::Font;
 use theme_settings::ThemeSettings;
 use collections::{HashMap, HashSet};
@@ -81,6 +81,7 @@ use workspace::{
     item::{Item, ItemEvent, TabContentParams},
     notifications::NotificationId,
 };
+use wu_actions::{OpenSettingsAt, OpenSettingsPage};
 
 const CONTENT_WIDTH: f32 = 736.;
 const COMPOSER_WIDTH: f32 = CONTENT_WIDTH + 32.;
@@ -141,6 +142,7 @@ const COPIED_FEEDBACK: Duration = Duration::from_millis(1200);
 const DOWNLOADED_FEEDBACK: Duration = Duration::from_secs(3);
 const REVEALED_HIGHLIGHT: Duration = Duration::from_secs(2);
 const AUTO_ADVANCE: Duration = Duration::from_millis(220);
+const FIRST_RUN_SETUP_DOCS_URL: &str = "https://github.com/Fenghu146/wuIDE/blob/main/FORK.md";
 const USAGE_POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const GROUP_SHIMMER: Duration = Duration::from_millis(3400);
 const FADE_IN: Duration = Duration::from_millis(260);
@@ -241,6 +243,8 @@ pub struct ChatView {
     _revealed_reset: Task<()>,
     _auto_advance: Task<()>,
     _poll_usage: Task<()>,
+    first_run_setup_prompt: Option<AgentKind>,
+    _first_run_setup_check: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -344,6 +348,14 @@ impl ChatView {
                 }
                 cx.notify();
             }),
+            cx.observe_global::<SettingsStore>(|this, cx| {
+                if this.first_run_setup_prompt == Some(AgentKind::DeepSeek)
+                    && AgentChatSettings::get_global(cx).has_deepseek_api_key()
+                {
+                    this.first_run_setup_prompt = None;
+                    cx.notify();
+                }
+            }),
         ];
         let mut view = Self {
             session,
@@ -431,13 +443,169 @@ impl ChatView {
             _revealed_reset: Task::ready(()),
             _auto_advance: Task::ready(()),
             _poll_usage: poll_usage,
+            first_run_setup_prompt: None,
+            _first_run_setup_check: Task::ready(()),
             _subscriptions: subscriptions,
         };
         view.pin_default_settings(cx);
         view.sync_answer_editors(window, cx);
         view.sync_turns(cx);
         view.offer_repo_digest(window, cx);
+        view.check_first_run_setup(cx);
         view
+    }
+
+    fn check_first_run_setup(&mut self, cx: &mut Context<Self>) {
+        let kind = self.session.read(cx).kind();
+        let settings = AgentChatSettings::get_global(cx);
+        if !matches!(kind, AgentKind::Pi | AgentKind::DeepSeek)
+            || settings.first_run_setup_seen(kind)
+        {
+            return;
+        }
+        if kind == AgentKind::DeepSeek {
+            if !settings.has_deepseek_api_key() {
+                self.first_run_setup_prompt = Some(kind);
+                cx.notify();
+            }
+            return;
+        }
+        self._first_run_setup_check = cx.spawn(async move |this, cx| {
+            let has_credentials = cx
+                .background_spawn(async { agent_harness::acp::pi_has_usable_credentials() })
+                .await;
+            this.update(cx, |this, cx| {
+                if !has_credentials {
+                    this.first_run_setup_prompt = Some(AgentKind::Pi);
+                    cx.notify();
+                }
+            })
+            .log_err();
+        });
+    }
+
+    fn dismiss_first_run_setup(&mut self, cx: &mut Context<Self>) {
+        if let Some(kind) = self.first_run_setup_prompt.take() {
+            AgentChatSettings::mark_first_run_setup_seen(kind, cx);
+            cx.notify();
+        }
+    }
+
+    fn import_pi_from_global(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_first_run_setup(cx);
+        let workspace = self.workspace.clone();
+        let refresh = cx.background_spawn(async { agent_harness::acp::resync_pi_from_global() });
+        cx.spawn(async move |_, cx| {
+            let message = match refresh.await {
+                Ok(count) => t!("Imported {count} Pi configuration files", count = count).to_string(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => t!(
+                    "No global Pi configuration found; sign in with Pi or use cc-switch first"
+                )
+                .to_string(),
+                Err(error) => {
+                    log::warn!("failed to import Pi configuration: {error}");
+                    t!("Could not import Pi configuration; see the log for details").to_string()
+                }
+            };
+            workspace
+                .update(cx, |workspace, cx| {
+                    workspace.show_toast(
+                        Toast::new(NotificationId::unique::<ChatView>(), message).autohide(),
+                        cx,
+                    )
+                })
+                .log_err();
+        })
+        .detach();
+    }
+
+    fn render_first_run_setup_prompt(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let kind = self.first_run_setup_prompt?;
+        let colors = cx.theme().colors();
+        let name = kind.label();
+        let primary_action = match kind {
+            AgentKind::Pi => Some(
+                Button::new("first-run-import-pi", t!("Import from global Pi config"))
+                    .on_click(cx.listener(|this, _, _, cx| this.import_pi_from_global(cx)))
+                    .into_any_element(),
+            ),
+            AgentKind::DeepSeek => Some(
+                Button::new("first-run-deepseek-key", t!("Enter DeepSeek API key"))
+                    .style(ButtonStyle::Filled)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        window.dispatch_action(
+                            Box::new(OpenSettingsAt {
+                                path: "agent_chat.deepseek_api_key".to_owned(),
+                                target: None,
+                            }),
+                            cx,
+                        );
+                        this.dismiss_first_run_setup(cx);
+                    }))
+                    .into_any_element(),
+            ),
+            AgentKind::Claude | AgentKind::Codex | AgentKind::Opencode => None,
+        };
+        Some(
+            div()
+                .id("agent-first-run-setup")
+                .w_full()
+                .mb(px(6.))
+                .p(px(12.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.elevated_surface_background)
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(t!("{name} needs credentials", name = name)),
+                )
+                .child(
+                    div()
+                        .text_color(colors.text_muted)
+                        .child(t!(
+                            "{name} runs with a private HOME, so it cannot see credentials from your global config until you import them or enter a key here.",
+                            name = name
+                        )),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .flex_wrap()
+                        .children(primary_action)
+                        .child(
+                            Button::new("first-run-open-settings", t!("Open Agent Chat settings"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    window.dispatch_action(
+                                        Box::new(OpenSettingsPage {
+                                            page: "Agent Chat".to_owned(),
+                                            target: None,
+                                        }),
+                                        cx,
+                                    );
+                                    this.dismiss_first_run_setup(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("first-run-docs", t!("Read setup docs")).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    cx.open_url(FIRST_RUN_SETUP_DOCS_URL);
+                                    this.dismiss_first_run_setup(cx);
+                                }),
+                            ),
+                        )
+                        .child(
+                            Button::new("first-run-dismiss", t!("Dismiss")).on_click(
+                                cx.listener(|this, _, _, cx| this.dismiss_first_run_setup(cx)),
+                            ),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     fn sync_answer_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3288,6 +3456,7 @@ impl ChatView {
                                 .child(div().min_w_0().truncate().child(project_name)),
                         ),
                     )
+                    .children(self.render_first_run_setup_prompt(cx))
                     .child(self.render_pill(COMPOSER_RADIUS, window, cx))
                     .child(
                         h_flex()
@@ -4235,6 +4404,7 @@ impl Render for ChatView {
                         .max_w(px(COMPOSER_WIDTH))
                         .px(px(16.))
                         .pb(px(8.))
+                        .children(self.render_first_run_setup_prompt(cx))
                         .child(self.render_status_strip(cx))
                         .children(self.render_todo_panel(cx))
                         .children(self.render_queue_panel(cx))
@@ -4448,7 +4618,7 @@ mod tests {
         session::tests::{add_test_columns, feed_events, new_store, run_until},
     };
     use agent_harness::{AgentEvent, SlashCommand};
-    use gpui::{KeyBinding, TestAppContext, VisualTestContext};
+    use gpui::{KeyBinding, TestAppContext, UpdateGlobal as _, VisualTestContext};
     use project::FakeFs;
 
     fn bind_composer_keys(cx: &mut TestAppContext) {
@@ -4496,6 +4666,54 @@ mod tests {
         view.read_with(cx, |view, cx| {
             view.completion_names(cx)
         })
+    }
+
+    #[gpui::test]
+    async fn deepseek_chat_offers_first_run_setup_until_dismissed(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            workspace::AppState::test(cx);
+            editor::init(cx);
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |content| {
+                    let agent_chat = content.agent_chat.get_or_insert_default();
+                    agent_chat.deepseek_api_key = None;
+                    agent_chat.first_run_setup_seen = None;
+                })
+            });
+        });
+        let has_key = cx.update(|cx| AgentChatSettings::get_global(cx).has_deepseek_api_key());
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        store.update(cx, |store, _| store.skip_plan_usage());
+        let project = project::Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::DeepSeek, directory.path().to_path_buf(), cx)
+        });
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        let chat = workspace.update_in(cx, |workspace, window, cx| {
+            let weak = cx.entity().downgrade();
+            let chat = cx.new(|cx| {
+                ChatView::new(session.clone(), store.clone(), project.clone(), weak, window, cx)
+            });
+            workspace.add_item_to_active_pane(Box::new(chat.clone()), None, true, window, cx);
+            chat
+        });
+        cx.run_until_parked();
+        let expected = (!has_key).then_some(AgentKind::DeepSeek);
+        assert_eq!(
+            chat.read_with(cx, |chat, _| chat.first_run_setup_prompt),
+            expected
+        );
+        if !has_key {
+            chat.update(cx, |chat, cx| chat.dismiss_first_run_setup(cx));
+            assert_eq!(
+                chat.read_with(cx, |chat, _| chat.first_run_setup_prompt),
+                None
+            );
+        }
     }
 
     #[gpui::test]

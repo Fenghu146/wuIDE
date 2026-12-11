@@ -1,4 +1,5 @@
 use agent_harness::{PermissionMode, ReasoningLevel};
+use gpui::App;
 use settings::{
     AgentChatAgent, AgentChatDefaultEffort, AgentChatWhileWorking, AutoCompactMode,
     ClaudeCodePermissionDefault,
@@ -30,6 +31,7 @@ pub struct AgentChatSettings {
     default_permissions: Vec<(AgentKind, PermissionMode)>,
     agents: Vec<AgentKind>,
     pub deepseek_api_key: Option<String>,
+    first_run_setup_seen: FirstRunSetupSeen,
     pub steer_while_working: bool,
     pub confirm_quit_while_working: bool,
     pub prevent_idle_sleep: bool,
@@ -40,6 +42,12 @@ pub struct AgentChatSettings {
     /// Ask the agent to name a chat after its first reply, which costs a request.
     pub smart_titles: bool,
     pub commit_message: CommitMessageSettings,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct FirstRunSetupSeen {
+    pi: bool,
+    deepseek: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -64,6 +72,29 @@ impl AgentChatSettings {
     pub fn has_deepseek_api_key(&self) -> bool {
         self.deepseek_api_key.is_some()
             || std::env::var("DEEPSEEK_API_KEY").is_ok_and(|key| !key.trim().is_empty())
+    }
+
+    pub fn first_run_setup_seen(&self, kind: AgentKind) -> bool {
+        match kind {
+            AgentKind::Pi => self.first_run_setup_seen.pi,
+            AgentKind::DeepSeek => self.first_run_setup_seen.deepseek,
+            AgentKind::Claude | AgentKind::Codex | AgentKind::Opencode => true,
+        }
+    }
+
+    pub fn mark_first_run_setup_seen(kind: AgentKind, cx: &mut App) {
+        settings::update_settings_file(<dyn fs::Fs>::global(cx), cx, move |content, _| {
+            let seen = content
+                .agent_chat
+                .get_or_insert_default()
+                .first_run_setup_seen
+                .get_or_insert_default();
+            match kind {
+                AgentKind::Pi => seen.pi = Some(true),
+                AgentKind::DeepSeek => seen.deepseek = Some(true),
+                AgentKind::Claude | AgentKind::Codex | AgentKind::Opencode => {}
+            }
+        });
     }
 }
 
@@ -134,6 +165,13 @@ impl Settings for AgentChatSettings {
             deepseek_api_key: content
                 .deepseek_api_key
                 .filter(|api_key| !api_key.trim().is_empty()),
+            first_run_setup_seen: {
+                let seen = content.first_run_setup_seen.unwrap_or_default();
+                FirstRunSetupSeen {
+                    pi: seen.pi.unwrap_or(false),
+                    deepseek: seen.deepseek.unwrap_or(false),
+                }
+            },
             steer_while_working: content.while_working.unwrap_or_default()
                 == AgentChatWhileWorking::Steer,
             confirm_quit_while_working: content.confirm_quit_while_working.unwrap_or(true),
@@ -218,5 +256,33 @@ impl AgentKind {
             AgentKind::DeepSeek => AgentChatAgent::DeepSeek,
             AgentKind::Pi => AgentChatAgent::Pi,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use settings::settings_content::SettingsContent;
+
+    #[test]
+    fn first_run_setup_is_unseen_for_new_installations() {
+        let settings = AgentChatSettings::from_settings(&SettingsContent::default());
+        assert!(!settings.first_run_setup_seen(AgentKind::Pi));
+        assert!(!settings.first_run_setup_seen(AgentKind::DeepSeek));
+        assert!(settings.first_run_setup_seen(AgentKind::Claude));
+    }
+
+    #[test]
+    fn first_run_setup_is_tracked_per_agent() {
+        let mut content = SettingsContent::default();
+        let seen = content
+            .agent_chat
+            .get_or_insert_default()
+            .first_run_setup_seen
+            .get_or_insert_default();
+        seen.pi = Some(true);
+        let settings = AgentChatSettings::from_settings(&content);
+        assert!(settings.first_run_setup_seen(AgentKind::Pi));
+        assert!(!settings.first_run_setup_seen(AgentKind::DeepSeek));
     }
 }
