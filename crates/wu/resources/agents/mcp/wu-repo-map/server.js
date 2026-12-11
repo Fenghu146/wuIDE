@@ -13,8 +13,15 @@
 "use strict";
 
 const { createHash } = require("node:crypto");
-const { existsSync, mkdirSync, readFileSync, writeFileSync } = require("node:fs");
-const { dirname, join } = require("node:path");
+const {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  statSync,
+  writeFileSync,
+} = require("node:fs");
+const { dirname, join, relative, resolve, sep } = require("node:path");
 const { createInterface } = require("node:readline");
 
 const SNAPSHOT_VERSION = 2;
@@ -63,6 +70,12 @@ const VENDORED_DIRS = new Set([
 const DIAGNOSTICS_SNAPSHOT_VERSION = 1;
 const DEFAULT_DIAGNOSTICS_LIMIT = 50;
 const MAX_DIAGNOSTICS_LIMIT = 500;
+const DEFAULT_SEARCH_LIMIT = 50;
+const MAX_SEARCH_LIMIT = 500;
+// A walk over a large checkout is bounded twice: by file count and by the size
+// of any one file, so one generated file cannot stall a search.
+const MAX_SEARCH_FILES = 5000;
+const MAX_SEARCH_LINE_CHARS = 240;
 const DIAGNOSTIC_SEVERITIES = new Set(["error", "warning", "info"]);
 // Only a fallback for snapshots written before `max_chars` existed; the IDE
 // records the real budget in the snapshot so both sides render identically.
@@ -240,6 +253,30 @@ const SOURCE_EXTENSIONS = new Set([
  * @property {string} [path]
  * @property {Severity} [severity]
  * @property {number} limit
+ */
+
+/**
+ * The filter `search` asks for.
+ * @typedef {object} SearchOptions
+ * @property {string} query
+ * @property {string} path Project-relative directory to search, or empty for all.
+ * @property {number} limit
+ */
+
+/**
+ * One working-tree match: `line` is zero for a file-name match.
+ * @typedef {object} SearchMatch
+ * @property {string} path
+ * @property {number} line
+ * @property {string} text
+ */
+
+/**
+ * @typedef {object} SearchOutcome
+ * @property {SearchMatch[]} matches
+ * @property {number} filesScanned
+ * @property {boolean} filesCapped
+ * @property {boolean} resultsCapped
  */
 
 /**
@@ -959,6 +996,176 @@ function renderDiagnostics(doc, options) {
   return `${text}\n`;
 }
 
+/** @param {string} line @returns {string} */
+function clipSearchLine(line) {
+  const trimmed = line.trim();
+  return trimmed.length > MAX_SEARCH_LINE_CHARS
+    ? `${trimmed.slice(0, MAX_SEARCH_LINE_CHARS)}…`
+    : trimmed;
+}
+
+// The walk never consults git: the files an agent is editing are usually the
+// untracked ones, which `git grep` cannot see.
+/**
+ * @param {string} projectRoot
+ * @param {string} searchRoot
+ * @param {string} query
+ * @param {number} limit
+ * @returns {SearchOutcome}
+ */
+function searchWorkingTree(projectRoot, searchRoot, query, limit) {
+  /** @type {SearchMatch[]} */
+  const matches = [];
+  let filesScanned = 0;
+  let filesCapped = false;
+  /** @type {string[]} */
+  const directories = [searchRoot];
+  while (directories.length > 0 && matches.length < limit) {
+    if (filesScanned >= MAX_SEARCH_FILES) {
+      filesCapped = true;
+      break;
+    }
+    const directory = directories.pop();
+    if (directory === undefined) break;
+    /** @type {import("node:fs").Dirent[]} */
+    let entries;
+    try {
+      entries = readdirSync(directory, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    entries.sort((left, right) => left.name.localeCompare(right.name));
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+      const entry = entries[index];
+      if (entry === undefined) continue;
+      if (entry.isDirectory()) {
+        // Hidden and vendored directories hold dependencies and caches, not
+        // the working tree the agent is editing.
+        if (entry.name.startsWith(".") || VENDORED_DIRS.has(entry.name)) continue;
+        directories.push(join(directory, entry.name));
+        continue;
+      }
+      // Symlinks are skipped so the walk cannot leave the project or loop.
+      if (!entry.isFile()) continue;
+      if (filesScanned >= MAX_SEARCH_FILES) {
+        filesCapped = true;
+        break;
+      }
+      const absolutePath = join(directory, entry.name);
+      const projectPath = normalizePath(relative(projectRoot, absolutePath));
+      filesScanned += 1;
+      if (entry.name.includes(query)) {
+        matches.push({ path: projectPath, line: 0, text: "" });
+        if (matches.length >= limit) break;
+      }
+      /** @type {string} */
+      let content;
+      try {
+        if (statSync(absolutePath).size > MAX_FILE_BYTES) continue;
+        content = readFileSync(absolutePath, "utf8");
+      } catch {
+        continue;
+      }
+      if (content.includes("\0")) continue;
+      for (const [lineIndex, line] of content.split(/\r?\n/).entries()) {
+        if (!line.includes(query)) continue;
+        matches.push({ path: projectPath, line: lineIndex + 1, text: clipSearchLine(line) });
+        if (matches.length >= limit) break;
+      }
+    }
+  }
+  return {
+    matches,
+    filesScanned,
+    filesCapped,
+    resultsCapped: matches.length >= limit,
+  };
+}
+
+/**
+ * @param {string} projectRoot
+ * @param {unknown} requested
+ * @returns {{root: string} | {error: string}}
+ */
+function searchRoot(projectRoot, requested) {
+  if (requested === undefined || requested === null || requested === "") {
+    return { root: projectRoot };
+  }
+  if (typeof requested !== "string") {
+    return { error: "Pass `path` as a project-relative directory." };
+  }
+  const wanted = normalizePath(requested);
+  const candidate = resolve(projectRoot, wanted);
+  const prefix = projectRoot.endsWith(sep) ? projectRoot : `${projectRoot}${sep}`;
+  const scoped = process.platform === "win32" ? candidate.toLowerCase() : candidate;
+  const base = process.platform === "win32" ? projectRoot.toLowerCase() : projectRoot;
+  const basePrefix = process.platform === "win32" ? prefix.toLowerCase() : prefix;
+  if (scoped !== base && !scoped.startsWith(basePrefix)) {
+    return { error: "`path` must be inside the project root." };
+  }
+  /** @type {import("node:fs").Stats} */
+  let stats;
+  try {
+    stats = statSync(candidate);
+  } catch {
+    return { error: `\`${wanted}\` does not exist in the project.` };
+  }
+  if (!stats.isDirectory()) return { error: `\`${wanted}\` is not a directory.` };
+  return { root: candidate };
+}
+
+/** @param {unknown} requested @returns {number} */
+function clampSearchLimit(requested) {
+  const number = Number(requested);
+  return Number.isFinite(number) && number >= 1
+    ? Math.min(Math.floor(number), MAX_SEARCH_LIMIT)
+    : DEFAULT_SEARCH_LIMIT;
+}
+
+/**
+ * @param {SearchOutcome} outcome
+ * @param {SearchOptions} options
+ * @returns {string}
+ */
+function renderSearch(outcome, options) {
+  const matchNoun = outcome.matches.length === 1 ? "match" : "matches";
+  const head = ["## Search", ""];
+  if (outcome.matches.length === 0) {
+    head.push(
+      `No matches for \`${options.query}\` in ${plural(outcome.filesScanned, "file")} searched.`,
+    );
+  } else {
+    head.push(
+      `${outcome.matches.length} ${matchNoun} for \`${options.query}\` in ` +
+        `${plural(outcome.filesScanned, "file")} scanned.`,
+    );
+  }
+  if (outcome.filesCapped) {
+    head.push(
+      `Stopped after scanning ${MAX_SEARCH_FILES} files; narrow \`path\` to search the rest.`,
+    );
+  }
+  if (outcome.resultsCapped) {
+    head.push(
+      `Showing the first ${outcome.matches.length}; raise \`limit\` (max ${MAX_SEARCH_LIMIT}) ` +
+        "or narrow `path` for more.",
+    );
+  }
+  /** @type {string[]} */
+  const lines = [];
+  /** @type {string | null} */
+  let currentPath = null;
+  for (const match of outcome.matches) {
+    if (match.path !== currentPath) {
+      currentPath = match.path;
+      lines.push("", `\`${match.path}\``);
+    }
+    lines.push(match.line === 0 ? "- file name" : `- line ${match.line}: ${match.text}`);
+  }
+  if (lines.length === 0) return `${head.join("\n")}\n`;
+  return `${head.join("\n")}\n${lines.join("\n")}\n`;
+}
+
 const TOOLS = [
   {
     name: "repo_map",
@@ -1047,6 +1254,38 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "search",
+    description:
+      "Literal substring search through this project's working tree, including files that are " +
+      "not tracked by git. Matches file names and text lines, and returns project-relative paths " +
+      "with one-based line numbers. Hidden and vendored directories, binary files and files over " +
+      "1 MiB are skipped. This is a substring search, not a regex engine; narrow `path` or raise " +
+      "`limit` when the result is cut short.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          minLength: 1,
+          description: "The exact, case-sensitive substring to look for.",
+        },
+        path: {
+          type: "string",
+          description:
+            "Only search this directory, relative to the project root (default: the whole project).",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: MAX_SEARCH_LIMIT,
+          description: `How many matches to return (default ${DEFAULT_SEARCH_LIMIT}).`,
+        },
+      },
+      required: ["query"],
+      additionalProperties: false,
+    },
+  },
 ];
 
 /** @param {string} text @returns {TextResult} */
@@ -1066,6 +1305,24 @@ function intOption(value, fallback) {
  * @returns {TextResult | undefined}
  */
 function callTool(name, args) {
+  if (name === "search") {
+    const query = args.query;
+    if (typeof query !== "string" || query.trim() === "") {
+      return textResult("Pass a non-empty `query` to search for.");
+    }
+    const projectRoot = process.cwd();
+    const scoped = searchRoot(projectRoot, args.path);
+    if ("error" in scoped) return textResult(scoped.error);
+    const limit = clampSearchLimit(args.limit);
+    const outcome = searchWorkingTree(projectRoot, scoped.root, query, limit);
+    return textResult(
+      renderSearch(outcome, {
+        query,
+        path: typeof args.path === "string" ? args.path : "",
+        limit,
+      }),
+    );
+  }
   if (name === "diagnostics") {
     const loaded = loadDiagnosticsSnapshot();
     if ("error" in loaded) return textResult(loaded.error);
@@ -1147,7 +1404,7 @@ function handle(message) {
       reply({
         protocolVersion: (message.params && message.params.protocolVersion) || "2025-06-18",
         capabilities: { tools: {} },
-        serverInfo: { name: "wu-repo-map", version: "1.2.0" },
+        serverInfo: { name: "wu-repo-map", version: "1.3.0" },
       });
       return;
     case "ping":
@@ -1195,7 +1452,9 @@ module.exports = {
   diagnosticsRefreshPath,
   renderDiagnostics,
   renderRepoMap,
+  renderSearch,
   renderSymbols,
+  searchWorkingTree,
   omittedPathLimit,
   coverageNotes,
   repoMapFreshnessLine,

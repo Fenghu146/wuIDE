@@ -37,6 +37,16 @@ const {
 const workdir = mkdtempSync(join(tmpdir(), "wu-repo-map-test-"));
 mkdirSync(join(workdir, "src"));
 writeFileSync(join(workdir, "src", "budget.rs"), "fn kept() {}\n");
+const searchFixture = join(workdir, "search-fixture");
+for (const directory of ["nested", "node_modules", ".hidden"]) {
+  mkdirSync(join(searchFixture, directory), { recursive: true });
+}
+writeFileSync(join(searchFixture, "untracked.cpp"), "void bubbleSort() {}\n// bubbleSort helper\n");
+writeFileSync(join(searchFixture, "nested", "needle.txt"), "nothing here\n");
+writeFileSync(join(searchFixture, "node_modules", "ignored.js"), "bubbleSort dependency\n");
+writeFileSync(join(searchFixture, ".hidden", "ignored.txt"), "bubbleSort hidden\n");
+writeFileSync(join(searchFixture, "binary.bin"), Buffer.from("bubbleSort\0binary"));
+writeFileSync(join(searchFixture, "large.txt"), `bubbleSort ${"x".repeat(1024 * 1024)}`);
 process.chdir(workdir);
 
 after(() => {
@@ -363,4 +373,56 @@ test("the coverage line names both parsed files and files with definitions", () 
     /^Parsed 52 \/ 60 candidate files \(5 unsupported language, 2 over 1024 KiB, 1 unreadable\); 51 with definitions\.$/m,
   );
   assert.match(text, /^showing 1–1 of 51 files with definitions\.$/m);
+});
+
+/** @param {Record<string, unknown>} args @returns {string} */
+function searchText(args) {
+  const result = callTool("search", args);
+  assert.ok(result);
+  return result.content[0].text;
+}
+
+test("search finds text in an untracked file and names its lines", () => {
+  const text = searchText({ query: "bubbleSort", path: "search-fixture" });
+  assert.match(text, /^2 matches for `bubbleSort` in \d+ files scanned\./m);
+  assert.match(text, /`search-fixture\/untracked\.cpp`/);
+  assert.match(text, /- line 1: void bubbleSort\(\) \{\}/);
+  assert.match(text, /- line 2: \/\/ bubbleSort helper/);
+});
+
+test("search matches a file name even when its text does not", () => {
+  const text = searchText({ query: "needle", path: "search-fixture" });
+  assert.match(text, /`search-fixture\/nested\/needle\.txt`/);
+  assert.match(text, /- file name/);
+});
+
+test("search skips vendored, hidden, binary and oversized files", () => {
+  const text = searchText({ query: "bubbleSort", path: "search-fixture" });
+  for (const name of ["ignored.js", "ignored.txt", "binary.bin", "large.txt"]) {
+    assert.doesNotMatch(text, new RegExp(name.replace(".", "\\.")));
+  }
+});
+
+test("search is case-sensitive and says when there is nothing to find", () => {
+  const text = searchText({ query: "BUBBLESORT", path: "search-fixture" });
+  assert.match(text, /^No matches for `BUBBLESORT` in \d+ files searched\./m);
+});
+
+test("search stops at the requested limit and says so", () => {
+  const text = searchText({ query: "bubbleSort", path: "search-fixture", limit: 1 });
+  assert.match(text, /^1 match for `bubbleSort`/m);
+  assert.match(text, /Showing the first 1; raise `limit`/);
+  assert.doesNotMatch(text, /- line 2:/);
+});
+
+test("search rejects an empty query and a path outside the project", () => {
+  assert.match(searchText({ query: "   " }), /Pass a non-empty `query`/);
+  assert.match(
+    searchText({ query: "bubbleSort", path: "../" }),
+    /`path` must be inside the project root/,
+  );
+  assert.match(
+    searchText({ query: "bubbleSort", path: "search-fixture/untracked.cpp" }),
+    /is not a directory/,
+  );
 });
