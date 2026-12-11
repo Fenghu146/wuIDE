@@ -4,6 +4,13 @@ All notable user-facing changes to Wu are listed here, newest first.
 
 ## Unreleased
 
+**Fixes**
+
+- Normalize `PATH` casing from the CLI environment on Windows, so extensions work when a shell reports `path` or `Path`
+- Resolve version-managed Node shims to the real executable before starting language servers
+- Escape apostrophes in Windows install paths before passing them to PowerShell during setup
+- Save files correctly on sshfs-win drives
+
 ## 1.5.2 - 2026-12-11
 
 **Performance**
