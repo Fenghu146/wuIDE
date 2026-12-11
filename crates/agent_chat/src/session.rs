@@ -747,6 +747,8 @@ enum SavedTranscript {
         subagents: Vec<SavedSubagent>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         queue: Vec<SavedPrompt>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        columns: Vec<SavedCompareColumn>,
     },
 }
 
@@ -784,6 +786,18 @@ impl From<&Prompt> for SavedPrompt {
 struct SavedSubagent {
     id: String,
     entries: Vec<SerializedEntry>,
+    #[serde(default)]
+    status: Option<DoneStatus>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedCompareColumn {
+    id: String,
+    kind: AgentKind,
+    #[serde(default)]
+    entries: Vec<SerializedEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    turn_usages: Vec<TurnUsage>,
     #[serde(default)]
     status: Option<DoneStatus>,
 }
@@ -1147,6 +1161,61 @@ struct ActiveRun {
     _events: Task<()>,
 }
 
+/// One agent's result column in a fanned-out run. The prompt and its context
+/// belong to the parent session; a column owns only the agent's own events.
+pub struct CompareColumn {
+    id: String,
+    kind: AgentKind,
+    label: SharedString,
+    model: Option<SharedString>,
+    harness: Arc<dyn Harness>,
+    transcript: Transcript,
+    turn_usages: Vec<TurnUsage>,
+    working: bool,
+    status: Option<DoneStatus>,
+    native_session_id: Option<String>,
+    context_tokens: Option<u64>,
+    run: Option<ActiveRun>,
+}
+
+impl CompareColumn {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn kind(&self) -> AgentKind {
+        self.kind
+    }
+
+    pub fn label(&self) -> &SharedString {
+        &self.label
+    }
+
+    pub fn model(&self) -> Option<&SharedString> {
+        self.model.as_ref()
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.transcript.entries
+    }
+
+    pub fn turn_usages(&self) -> &[TurnUsage] {
+        &self.turn_usages
+    }
+
+    pub fn working(&self) -> bool {
+        self.working
+    }
+
+    pub fn status(&self) -> Option<DoneStatus> {
+        self.status
+    }
+
+    pub fn context_tokens(&self) -> Option<u64> {
+        self.context_tokens
+    }
+}
+
 pub enum SessionEvent {
     MetadataChanged,
     SettingsChanged,
@@ -1167,6 +1236,7 @@ pub struct AgentSession {
     metadata: SessionMetadata,
     transcript: Transcript,
     subagents: HashMap<String, Subagent>,
+    columns: Vec<CompareColumn>,
     working: bool,
     compacting: bool,
     pending_retained: Vec<RetainedItem>,
@@ -1201,13 +1271,14 @@ impl AgentSession {
         languages: Arc<LanguageRegistry>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (entries, saved_subagents, saved_queue) = match saved {
+        let (entries, saved_subagents, saved_queue, saved_columns) = match saved {
             SavedTranscript::Current {
                 entries,
                 subagents,
                 queue,
-            } => (entries, subagents, queue),
-            SavedTranscript::EntriesOnly(entries) => (entries, Vec::new(), Vec::new()),
+                columns,
+            } => (entries, subagents, queue, columns),
+            SavedTranscript::EntriesOnly(entries) => (entries, Vec::new(), Vec::new(), Vec::new()),
         };
         let transcript = Transcript::load(entries, &languages, cx);
         let subagents = saved_subagents
@@ -1219,6 +1290,23 @@ impl AgentSession {
                     started_at: Instant::now(),
                 };
                 (saved.id, subagent)
+            })
+            .collect();
+        let columns = saved_columns
+            .into_iter()
+            .map(|saved| CompareColumn {
+                id: saved.id,
+                label: saved.kind.label().into(),
+                kind: saved.kind,
+                model: None,
+                harness: saved.kind.new_harness(),
+                transcript: Transcript::load(saved.entries, &languages, cx),
+                turn_usages: saved.turn_usages,
+                working: false,
+                status: Some(saved.status.unwrap_or(DoneStatus::Interrupted)),
+                native_session_id: None,
+                context_tokens: None,
+                run: None,
             })
             .collect();
         Self {
@@ -1234,6 +1322,7 @@ impl AgentSession {
             metadata,
             transcript,
             subagents,
+            columns,
             working: false,
             compacting: false,
             pending_retained: Vec::new(),
@@ -1286,6 +1375,14 @@ impl AgentSession {
         self.subagents.get(id)
     }
 
+    pub fn columns(&self) -> &[CompareColumn] {
+        &self.columns
+    }
+
+    pub fn column(&self, id: &str) -> Option<&CompareColumn> {
+        self.columns.iter().find(|column| column.id == id)
+    }
+
     pub fn subagent_running(&self, id: &str) -> bool {
         let Some(subagent) = self.subagents.get(id) else {
             return false;
@@ -1323,7 +1420,7 @@ impl AgentSession {
     }
 
     pub fn is_working(&self) -> bool {
-        self.working
+        self.working || self.columns.iter().any(|column| column.working)
     }
 
     fn agent_activity(&self) -> Option<workspace::AgentActivity> {
@@ -1331,7 +1428,7 @@ impl AgentSession {
             None
         } else if !self.pending_questions.is_empty() {
             Some(workspace::AgentActivity::NeedsInput)
-        } else if self.working {
+        } else if self.is_working() {
             Some(workspace::AgentActivity::Working)
         } else {
             None
@@ -1763,13 +1860,33 @@ impl AgentSession {
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         self.prompt_after_stop = None;
         self.user_stopped = true;
-        match &self.run {
-            Some(run) => run.interrupt.cancel(),
-            None => {
-                self.working = false;
-                cx.notify();
-            }
+        let primary_running = self.run.is_some();
+        if let Some(run) = &self.run {
+            run.interrupt.cancel();
         }
+        self.stop_columns(cx);
+        if !primary_running {
+            self.working = false;
+            cx.notify();
+        }
+    }
+
+    pub fn stop_columns(&mut self, cx: &mut Context<Self>) {
+        if self.columns.is_empty() {
+            return;
+        }
+        for column in &mut self.columns {
+            if let Some(run) = column.run.take() {
+                run.interrupt.cancel();
+            }
+            if column.working || column.status.is_none() {
+                column.status = Some(DoneStatus::Interrupted);
+            }
+            column.working = false;
+            column.transcript.cancel_running_tools();
+        }
+        self.save_entries(cx);
+        cx.notify();
     }
 
     pub fn answer(&mut self, id: &str, answers: Vec<UserInputAnswer>, cx: &mut Context<Self>) {
@@ -2032,6 +2149,256 @@ impl AgentSession {
         cx.notify();
     }
 
+    /// Runs one shared prompt in several agents, each in its own result column.
+    pub fn fan_out(&mut self, prompt: Prompt, kinds: Vec<AgentKind>, cx: &mut Context<Self>) {
+        let harnesses = kinds.iter().copied().map(AgentKind::new_harness).collect();
+        self.fan_out_with_harnesses(prompt, kinds, harnesses, cx);
+    }
+
+    fn fan_out_with_harnesses(
+        &mut self,
+        prompt: Prompt,
+        kinds: Vec<AgentKind>,
+        harnesses: Vec<Arc<dyn Harness>>,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = self.metadata.settings.clone();
+        let cwd = self.metadata.cwd.to_string_lossy().into_owned();
+        let deepseek_api_key = AgentChatSettings::get_global(cx).deepseek_api_key.clone();
+        let auto_compact_tokens = self.auto_compact_tokens(cx);
+        let chrome = AgentChatSettings::get_global(cx).claude_in_chrome;
+        for (kind, harness) in kinds.into_iter().zip(harnesses) {
+            let id = uuid::Uuid::new_v4().to_string();
+            let mut column = CompareColumn {
+                id: id.clone(),
+                kind,
+                label: kind.label().into(),
+                model: None,
+                harness,
+                transcript: Transcript::default(),
+                turn_usages: Vec::new(),
+                working: true,
+                status: None,
+                native_session_id: None,
+                context_tokens: None,
+                run: None,
+            };
+            column.transcript.push_user(
+                prompt.text.clone(),
+                prompt.attachments.clone(),
+                prompt.skills.clone(),
+            );
+            let request = RunRequest {
+                prompt: prompt.text.clone(),
+                attachments: attachment_paths(&prompt.attachments),
+                skills: prompt.skills.clone(),
+                model: None,
+                reasoning: None,
+                model_options: serde_json::Map::new(),
+                cwd: cwd.clone(),
+                permission: settings.permission,
+                resume: None,
+                fork: None,
+                deepseek_api_key: deepseek_api_key.clone(),
+                mcp_servers: Vec::new(),
+                auto_compact_tokens,
+                chrome,
+                drop_prompt: None,
+                ephemeral: false,
+            };
+            let (steering_tx, steering_rx) = tokio::sync::mpsc::channel(32);
+            let interrupt = CancellationToken::new();
+            let (permission_tx, permission_rx) = tokio::sync::watch::channel(settings.permission);
+            let controls = RunControls {
+                // A column has no question UI of its own; answer with no choices
+                // rather than leaving the harness waiting for the shared composer.
+                request_input: Box::new(|_questions| {
+                    let (answer_tx, answer_rx) = tokio::sync::oneshot::channel();
+                    if answer_tx.send(Vec::new()).is_err() {
+                        log::debug!("agent stopped waiting for an answer");
+                    }
+                    answer_rx
+                }),
+                steering: steering_rx,
+                interrupt: interrupt.clone(),
+                permission: permission_rx,
+            };
+            let harness = column.harness.clone();
+            let work = spawn_agent_work(cx, async move { harness.run(request, controls).await });
+            let events = cx.spawn(async move |this, cx| {
+                let mut stream = match work.await {
+                    Ok(Ok(stream)) => stream,
+                    Ok(Err(error)) => {
+                        this.update(cx, |this, cx| {
+                            this.fail_column(&id, error.to_string(), cx)
+                        })
+                        .log_err();
+                        return;
+                    }
+                    Err(error) => {
+                        this.update(cx, |this, cx| {
+                            this.fail_column(&id, error.to_string(), cx)
+                        })
+                        .log_err();
+                        return;
+                    }
+                };
+                while let Some(event) = stream.next().await {
+                    let update = match event {
+                        Ok(event) => {
+                            this.update(cx, |this, cx| this.apply_column_event(&id, event, cx))
+                        }
+                        Err(error) => this.update(cx, |this, cx| {
+                            this.column_notice(&id, error.to_string(), cx)
+                        }),
+                    };
+                    if update.is_err() {
+                        return;
+                    }
+                }
+                this.update(cx, |this, cx| this.column_stream_ended(&id, cx))
+                    .log_err();
+            });
+            column.run = Some(ActiveRun {
+                steering: steering_tx,
+                interrupt,
+                permission: permission_tx,
+                _events: events,
+            });
+            self.columns.push(column);
+        }
+        self.save_entries(cx);
+        cx.notify();
+    }
+
+    fn apply_column_event(&mut self, column_id: &str, event: AgentEvent, cx: &mut Context<Self>) {
+        let languages = self.languages.clone();
+        {
+            let Some(column) = self.columns.iter_mut().find(|column| column.id == column_id)
+            else {
+                return;
+            };
+            match event {
+                AgentEvent::SessionStarted {
+                    session_id, model, ..
+                } => {
+                    if !session_id.is_empty() {
+                        column.native_session_id = Some(session_id);
+                    }
+                    if !model.is_empty() {
+                        column.model = Some(model.into());
+                    }
+                }
+                AgentEvent::TextDelta { text } => {
+                    column
+                        .transcript
+                        .append_text(&text, false, &languages, cx);
+                }
+                AgentEvent::ReasoningDelta { text } => {
+                    column
+                        .transcript
+                        .append_text(&text, true, &languages, cx);
+                }
+                AgentEvent::AssistantMessageCompleted { .. } => {
+                    column.transcript.text_block_open = false;
+                }
+                AgentEvent::ToolCall { id, call } => {
+                    column.transcript.start_tool(id, call);
+                }
+                AgentEvent::ToolResult {
+                    id,
+                    is_error,
+                    output,
+                    diff,
+                } => {
+                    column
+                        .transcript
+                        .finish_tool(&id, is_error, output, diff);
+                }
+                AgentEvent::ContextUsage { tokens, .. } => {
+                    column.context_tokens = tokens;
+                }
+                AgentEvent::Usage {
+                    input_tokens,
+                    output_tokens,
+                } => {
+                    if let Some(usage) = column.turn_usages.last_mut() {
+                        usage.input_tokens = usage.input_tokens.saturating_add(input_tokens);
+                        usage.output_tokens = usage.output_tokens.saturating_add(output_tokens);
+                    } else {
+                        column.turn_usages.push(TurnUsage {
+                            turn: 0,
+                            input_tokens,
+                            output_tokens,
+                        });
+                    }
+                }
+                AgentEvent::Error { message } => {
+                    column.transcript.push_notice(message, true);
+                }
+                AgentEvent::Done {
+                    status,
+                    session_id,
+                    ..
+                } => {
+                    if let Some(session_id) = session_id.filter(|id| !id.is_empty()) {
+                        column.native_session_id = Some(session_id);
+                    }
+                    column.working = false;
+                    column.status = Some(status);
+                    column.transcript.text_block_open = false;
+                    column.transcript.cancel_running_tools();
+                }
+                _ => {}
+            }
+        }
+        self.save_entries(cx);
+        cx.notify();
+    }
+
+    fn column_notice(&mut self, column_id: &str, message: String, cx: &mut Context<Self>) {
+        if let Some(column) = self
+            .columns
+            .iter_mut()
+            .find(|column| column.id == column_id)
+        {
+            column.transcript.push_notice(message, true);
+        }
+        self.save_entries(cx);
+        cx.notify();
+    }
+
+    fn fail_column(&mut self, column_id: &str, message: String, cx: &mut Context<Self>) {
+        if let Some(column) = self
+            .columns
+            .iter_mut()
+            .find(|column| column.id == column_id)
+        {
+            column.transcript.push_notice(message, true);
+            column.working = false;
+            column.status = Some(DoneStatus::Errored);
+            column.run = None;
+        }
+        self.save_entries(cx);
+        cx.notify();
+    }
+
+    fn column_stream_ended(&mut self, column_id: &str, cx: &mut Context<Self>) {
+        if let Some(column) = self
+            .columns
+            .iter_mut()
+            .find(|column| column.id == column_id)
+        {
+            if column.working && column.status.is_none() {
+                column.status = Some(DoneStatus::Interrupted);
+            }
+            column.working = false;
+            column.transcript.cancel_running_tools();
+        }
+        self.save_entries(cx);
+        cx.notify();
+    }
+
     fn fail_run(&mut self, message: String, cx: &mut Context<Self>) {
         if self.native_fork_pending() {
             log::warn!(
@@ -2104,6 +2471,9 @@ impl AgentSession {
     fn close_for_deletion(&mut self, cx: &mut Context<Self>) -> Vec<Task<()>> {
         self.deleted = true;
         self.run = None;
+        for column in &mut self.columns {
+            column.run = None;
+        }
         self.prompt_after_stop = None;
         self.pending_questions.clear();
         self.working = false;
@@ -2661,10 +3031,23 @@ impl AgentSession {
             })
             .collect();
         subagents.sort_by(|left, right| left.id.cmp(&right.id));
+        let mut columns: Vec<SavedCompareColumn> = self
+            .columns
+            .iter()
+            .map(|column| SavedCompareColumn {
+                id: column.id.clone(),
+                kind: column.kind,
+                entries: column.transcript.serialize(cx),
+                turn_usages: column.turn_usages.clone(),
+                status: column.status,
+            })
+            .collect();
+        columns.sort_by(|left, right| left.id.cmp(&right.id));
         SavedTranscript::Current {
             entries: self.transcript.serialize(cx),
             subagents,
             queue: self.queue.iter().map(|queued| (&queued.prompt).into()).collect(),
+            columns,
         }
     }
 
@@ -6286,6 +6669,179 @@ pub(crate) mod tests {
         let saved: SavedTranscript =
             serde_json::from_str(r#"{"entries":[],"queue":[{"text":"later"}]}"#).expect("parses");
         assert!(matches!(saved, SavedTranscript::Current { queue, .. } if queue.len() == 1));
+    }
+
+    #[test]
+    fn saved_compare_columns_round_trip() {
+        let saved: SavedTranscript = serde_json::from_str(
+            r#"{
+                "entries": [],
+                "columns": [{
+                    "id": "column-1",
+                    "kind": "codex",
+                    "entries": [{"type":"user","text":"hi","at":1}],
+                    "turn_usages": [{"turn":0,"input_tokens":10,"output_tokens":20}],
+                    "status": "completed"
+                }]
+            }"#,
+        )
+        .expect("parses");
+        let SavedTranscript::Current { columns, .. } = &saved else {
+            panic!("expected the current transcript shape");
+        };
+        assert_eq!(columns.len(), 1);
+        assert_eq!(columns[0].kind, AgentKind::Codex);
+        assert_eq!(columns[0].turn_usages.len(), 1);
+        assert_eq!(columns[0].status, Some(DoneStatus::Completed));
+        let json = serde_json::to_string(&saved).expect("serializes");
+        let restored: SavedTranscript = serde_json::from_str(&json).expect("round-trips");
+        let SavedTranscript::Current { columns, .. } = restored else {
+            panic!("expected the current transcript shape");
+        };
+        assert_eq!(columns.len(), 1);
+        assert_eq!(columns[0].id, "column-1");
+    }
+
+    pub(crate) fn feed_column_events(
+        session: &Entity<AgentSession>,
+        column_id: &str,
+        events: Vec<AgentEvent>,
+        cx: &mut TestAppContext,
+    ) {
+        session.update(cx, |session, cx| {
+            for event in events {
+                session.apply_column_event(column_id, event, cx);
+            }
+        });
+    }
+
+    pub(crate) fn add_test_columns(session: &Entity<AgentSession>, cx: &mut TestAppContext) {
+        session.update(cx, |session, cx| {
+            for (index, kind) in [AgentKind::Claude, AgentKind::Codex]
+                .into_iter()
+                .enumerate()
+            {
+                let id = format!("column-{index}");
+                let mut column = CompareColumn {
+                    id,
+                    kind,
+                    label: kind.label().into(),
+                    model: None,
+                    harness: kind.new_harness(),
+                    transcript: Transcript::default(),
+                    turn_usages: vec![TurnUsage {
+                        turn: 0,
+                        input_tokens: 10 + index as u64,
+                        output_tokens: 20 + index as u64,
+                    }],
+                    working: false,
+                    status: Some(DoneStatus::Completed),
+                    native_session_id: None,
+                    context_tokens: None,
+                    run: None,
+                };
+                column.transcript.push_user("compare me".into(), Vec::new(), Vec::new());
+                column.transcript.append_text(
+                    &format!("answer from {kind:?}"),
+                    false,
+                    &session.languages.clone(),
+                    cx,
+                );
+                session.columns.push(column);
+            }
+            cx.notify();
+        });
+    }
+
+    #[gpui::test]
+    async fn fan_out_gives_each_column_its_own_transcript_and_usage(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+        });
+        let harness = || -> Arc<dyn Harness> {
+            Arc::new(ClaudeHarness::new().with_executable(fake_claude()))
+        };
+        session.update(cx, |session, cx| {
+            session.fan_out_with_harnesses(
+                Prompt::text("compare this"),
+                vec![AgentKind::Claude, AgentKind::Codex],
+                vec![harness(), harness()],
+                cx,
+            );
+        });
+        let ids = session.read_with(cx, |session, _| {
+            session
+                .columns()
+                .iter()
+                .map(|column| column.id().to_string())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(ids.len(), 2);
+        assert!(session.read_with(cx, |session, _| session.is_working()));
+        for (index, id) in ids.iter().enumerate() {
+            feed_column_events(
+                &session,
+                id,
+                vec![
+                    AgentEvent::TextDelta {
+                        text: format!("reply {index}"),
+                    },
+                    AgentEvent::Usage {
+                        input_tokens: (index as u64 + 1) * 10,
+                        output_tokens: (index as u64 + 1) * 20,
+                    },
+                    AgentEvent::Usage {
+                        input_tokens: 1,
+                        output_tokens: 2,
+                    },
+                    AgentEvent::Done {
+                        status: DoneStatus::Completed,
+                        result: None,
+                        error: None,
+                        session_id: None,
+                    },
+                ],
+                cx,
+            );
+        }
+        session.read_with(cx, |session, cx| {
+            assert_eq!(session.columns().len(), 2);
+            for (index, column) in session.columns().iter().enumerate() {
+                let users: Vec<&str> = column
+                    .entries()
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        Entry::User { text, .. } => Some(text.as_ref()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(users, ["compare this"]);
+                let replies: Vec<String> = column
+                    .entries()
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        Entry::Assistant { markdown, .. } => {
+                            Some(markdown.read(cx).source().to_string())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(replies, [format!("reply {index}")]);
+                assert_eq!(column.status(), Some(DoneStatus::Completed));
+                assert_eq!(column.turn_usages().len(), 1);
+                assert_eq!(
+                    column.turn_usages()[0].input_tokens,
+                    (index as u64 + 1) * 10 + 1
+                );
+                assert_eq!(
+                    column.turn_usages()[0].output_tokens,
+                    (index as u64 + 1) * 20 + 2
+                );
+            }
+            assert!(!session.is_working());
+        });
     }
 
     fn user_texts(session: &Entity<AgentSession>, cx: &mut TestAppContext) -> Vec<String> {

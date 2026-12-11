@@ -18,21 +18,25 @@ mod todo_panel;
 pub(crate) use composer_refs::{ComposerRefTarget, DiagnosticCitation, SelectionRef};
 
 use crate::{
-    AgentChatSettings, MoveChatToPanel, MoveChatToTab, RenameChat, Send, Stop, SubmitAnswer,
+    AgentChatSettings, AgentKind, MoveChatToPanel, MoveChatToTab, RenameChat, Send, Stop,
+    SubmitAnswer,
     chat_style::{
         Chip, accent, flavour_seed, flavour_word, format_elapsed, gradient_spinner, hairline, ink,
         mix, page, text_faint, ui, wash,
     },
     model_picker::{ModelPicker, Selection, agent_icon},
-    session::{AgentSession, AgentStore, Entry, PendingQuestion, Prompt, ToolEntry, ToolStatus},
+    session::{
+        AgentSession, AgentStore, CompareColumn, Entry, PendingQuestion, Prompt, ToolEntry,
+        ToolStatus,
+    },
     slash_commands::{
         CommandToken, ContextCommand, ExtensionCommandCall, app_command_for_text,
         context_command_calls, extension_command_calls, replace_context_command_call,
         replace_extension_command_call,
     },
-    usage_rings::{ContextCard, UsageCard, context_chip, usage_chip},
+    usage_rings::{ContextCard, UsageCard, context_chip, usage_chip, with_separators},
 };
-use agent_harness::{ToolCall, UserInputAnswer, UserInputQuestion, view};
+use agent_harness::{DoneStatus, ToolCall, UserInputAnswer, UserInputQuestion, view};
 
 /// Upper bound on generated context injected into the composer, so a large
 /// repository cannot stall the editor behind a huge string.
@@ -60,15 +64,15 @@ use gpui::{FollowMode, ListAlignment, ListState, list};
 #[cfg(test)]
 use gpui::ListOffset;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     rc::Rc,
     {sync::Arc, time::Duration},
 };
 use theme::ActiveTheme as _;
 use util::ResultExt as _;
 use ui::{
-    CommonAnimationExt as _, Icon, IconName, IconSize, Label, PopoverMenu, PopoverMenuHandle,
-    Tooltip, prelude::*,
+    CommonAnimationExt as _, ContextMenu, ContextMenuEntry, Icon, IconName, IconSize, Label,
+    PopoverMenu, PopoverMenuHandle, Tooltip, prelude::*,
 };
 use std::time::Instant;
 use gpui::ExternalPaths;
@@ -164,6 +168,10 @@ pub struct ChatView {
     composer: Entity<Editor>,
     list: ListState,
     turns: Vec<Turn>,
+    compare_lists: HashMap<String, ListState>,
+    compare_turns: HashMap<String, Vec<Turn>>,
+    compare_selection: Rc<RefCell<Vec<AgentKind>>>,
+    compare_menu: PopoverMenuHandle<ContextMenu>,
     show_scroll_button: bool,
     expanded_rows: HashSet<String>,
     group_overrides: HashMap<String, bool>,
@@ -352,6 +360,10 @@ impl ChatView {
             composer,
             list,
             turns: Vec::new(),
+            compare_lists: HashMap::default(),
+            compare_turns: HashMap::default(),
+            compare_selection: Rc::new(RefCell::new(Vec::new())),
+            compare_menu: PopoverMenuHandle::default(),
             show_scroll_button: false,
             expanded_rows: HashSet::default(),
             group_overrides: HashMap::default(),
@@ -1599,6 +1611,42 @@ impl ChatView {
             self.list.splice(start..old_count, turns.len() - start);
         }
         self.turns = turns;
+        self.sync_compare_columns(cx);
+    }
+
+    fn sync_compare_columns(&mut self, cx: &App) {
+        let session = self.session.read(cx);
+        let ids: Vec<String> = session
+            .columns()
+            .iter()
+            .map(|column| column.id().to_string())
+            .collect();
+        self.compare_lists.retain(|id, _| ids.contains(id));
+        self.compare_turns.retain(|id, _| ids.contains(id));
+        for id in ids {
+            let Some(column) = session.column(&id) else {
+                continue;
+            };
+            let turns = group_turns(column.entries());
+            let previous = self.compare_turns.get(&id);
+            let old_count = previous.map_or(0, Vec::len);
+            let unchanged = previous.map_or(0, |old| {
+                old.iter()
+                    .zip(&turns)
+                    .take_while(|(old, new)| old.user == new.user)
+                    .count()
+            });
+            let list = self.compare_lists.entry(id.clone()).or_insert_with(|| {
+                let list = ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW));
+                list.set_follow_mode(FollowMode::Tail);
+                list
+            });
+            if unchanged < old_count || turns.len() > old_count {
+                let start = unchanged.min(old_count);
+                list.splice(start..old_count, turns.len() - start);
+            }
+            self.compare_turns.insert(id, turns);
+        }
     }
 
     fn render_turn(&mut self, turn_index: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1675,6 +1723,7 @@ impl ChatView {
         save: Option<SaveTarget>,
         editable: bool,
         align_end: bool,
+        compare_prompt: Option<Prompt>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let timestamp = chrono::DateTime::from_timestamp(at, 0)
@@ -1770,7 +1819,7 @@ impl ChatView {
                         .justify_center()
                         .rounded(px(6.))
                         .cursor_pointer()
-                        .visible_on_hover(group)
+                        .visible_on_hover(group.clone())
                         .hover(|style| style.bg(ink(0.08, cx)))
                         .tooltip(Tooltip::text(if saved {
                             tc!("chat", "Remove from saved")
@@ -1805,6 +1854,95 @@ impl ChatView {
                                 )
                             });
                         })),
+                )
+            })
+            .when_some(compare_prompt, |this, prompt| {
+                let view = self.this.clone();
+                let selection = self.compare_selection.clone();
+                let handle = self.compare_menu.clone();
+                let session_kind = self.session.read(cx).kind();
+                let menu_id = format!("run-in-other-agents-{group}");
+                this.child(
+                    PopoverMenu::new(menu_id)
+                        .trigger_with_tooltip(
+                            IconButton::new(
+                                format!("run-in-other-agents-trigger-{group}"),
+                                IconName::AgentGitBranch,
+                            )
+                            .icon_size(IconSize::Small)
+                            .visible_on_hover(group.clone()),
+                            Tooltip::text(t!("Run in other agents…")),
+                        )
+                        .anchor(gpui::Anchor::TopRight)
+                        .menu(move |window, cx| {
+                            let view = view.clone();
+                            let selection = selection.clone();
+                            let handle = handle.clone();
+                            let prompt = prompt.clone();
+                            Some(ContextMenu::build_persistent(
+                                window,
+                                cx,
+                                move |menu, _, _| {
+                                    let chosen = selection.borrow().clone();
+                                    let mut menu = menu.header(t!("Compare agents"));
+                                    for kind in AgentKind::ALL {
+                                        if kind == session_kind {
+                                            continue;
+                                        }
+                                        let is_on = chosen.contains(&kind);
+                                        let view = view.clone();
+                                        let selection = selection.clone();
+                                        menu = menu.item(
+                                            ContextMenuEntry::new(kind.label())
+                                                .toggleable(IconPosition::Start, is_on)
+                                                .handler(move |_, cx| {
+                                                    let mut chosen = selection.borrow_mut();
+                                                    if let Some(index) =
+                                                        chosen.iter().position(|item| *item == kind)
+                                                    {
+                                                        chosen.remove(index);
+                                                    } else if chosen.len() < 3 {
+                                                        chosen.push(kind);
+                                                    }
+                                                    drop(chosen);
+                                                    view.update(cx, |_, cx| cx.notify()).log_err();
+                                                }),
+                                        );
+                                    }
+                                    menu.separator().item(
+                                        ContextMenuEntry::new(t!("Run comparison"))
+                                            .disabled(chosen.is_empty())
+                                            .handler({
+                                                let view = view.clone();
+                                                let prompt = prompt.clone();
+                                                let handle = handle.clone();
+                                                let selection = selection.clone();
+                                                move |window, cx| {
+                                                    let kinds =
+                                                        std::mem::take(&mut *selection.borrow_mut());
+                                                    if kinds.is_empty() {
+                                                        return;
+                                                    }
+                                                    view.update(cx, |view, cx| {
+                                                        view.session.update(cx, |session, cx| {
+                                                            session.fan_out(
+                                                                prompt.clone(),
+                                                                kinds,
+                                                                cx,
+                                                            )
+                                                        });
+                                                    })
+                                                    .log_err();
+                                                    // Hiding here would re-enter the menu's own update.
+                                                    let handle = handle.clone();
+                                                    window
+                                                        .defer(cx, move |_, cx| handle.hide(cx));
+                                                }
+                                            }),
+                                    )
+                                },
+                            ))
+                        }),
                 )
             })
     }
@@ -1858,6 +1996,7 @@ impl ChatView {
             text,
             at,
             attachments,
+            skills,
             ..
         }) = self.entries(cx).get(index)
         else {
@@ -1865,6 +2004,12 @@ impl ChatView {
         };
         let text = text.clone();
         let attachments = attachments.clone();
+        let compare_prompt = (self.subagent.is_none()).then(|| Prompt {
+            text: text.to_string(),
+            attachments: attachments.clone(),
+            skills: skills.clone(),
+            title_hint: None,
+        });
         let editable =
             self.subagent.is_none() && self.session.read(cx).editable_message() == Some(index);
         let line_count = text.lines().count();
@@ -2002,7 +2147,18 @@ impl ChatView {
                         )
                     }),
             )
-            .child(self.hover_strip(group, *at, copy, save, editable, true, cx))
+            .child(
+                self.hover_strip(
+                    group,
+                    *at,
+                    copy,
+                    save,
+                    editable,
+                    true,
+                    compare_prompt,
+                    cx,
+                ),
+            )
             .into_any_element()
     }
 
@@ -2349,7 +2505,16 @@ impl ChatView {
             .w_full()
             .children(rows)
             .when(show_strip, |this| {
-                this.child(self.hover_strip(group, last_at, copy, save, false, false, cx))
+                this.child(self.hover_strip(
+                    group,
+                    last_at,
+                    copy,
+                    save,
+                    false,
+                    false,
+                    self.compare_prompt_for_turn(turn_index, cx),
+                    cx,
+                ))
             })
             .when(is_working && is_last_turn, |this| {
                 this.child(self.render_working_trailer(cx))
@@ -3591,9 +3756,287 @@ impl ChatView {
         }
     }
 
+    fn compare_prompt_for_turn(&self, turn_index: usize, cx: &App) -> Option<Prompt> {
+        if self.subagent.is_some() {
+            return None;
+        }
+        let user = self.turns.get(turn_index)?.user?;
+        let Entry::User {
+            text,
+            attachments,
+            skills,
+            ..
+        } = self.entries(cx).get(user)?
+        else {
+            return None;
+        };
+        Some(Prompt {
+            text: text.to_string(),
+            attachments: attachments.clone(),
+            skills: skills.clone(),
+            title_hint: None,
+        })
+    }
+
+    fn render_compare_tool(&self, tool: &ToolEntry, cx: &Context<Self>) -> AnyElement {
+        let (label, detail) = view::tool_chip_content(&tool.call);
+        let muted = cx.theme().colors().text_muted;
+        let status = match tool.status {
+            ToolStatus::Running => t!("Running"),
+            ToolStatus::Completed => t!("Done"),
+            ToolStatus::Failed => t!("Failed"),
+            ToolStatus::Canceled => t!("Stopped"),
+        };
+        h_flex()
+            .w_full()
+            .gap(px(SPACE_SM))
+            .p(px(8.))
+            .rounded(px(6.))
+            .bg(wash(0.04, cx))
+            .child(icon(tool_icon(&tool.call), 14.).text_color(muted))
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .flex_1()
+                    .gap(px(2.))
+                    .child(div().text_size(ui(12.)).child(label))
+                    .when(!detail.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .text_size(ui(11.))
+                                .text_color(text_faint(cx))
+                                .child(detail),
+                        )
+                    }),
+            )
+            .child(div().text_size(ui(11.)).text_color(muted).child(status))
+            .into_any_element()
+    }
+
+    fn render_compare_turn(
+        &mut self,
+        column_id: &str,
+        turn_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(turn) = self
+            .compare_turns
+            .get(column_id)
+            .and_then(|turns| turns.get(turn_index))
+            .cloned()
+        else {
+            return div().into_any_element();
+        };
+        let Some(column) = self.session.read(cx).column(column_id) else {
+            return div().into_any_element();
+        };
+        let entries = column.entries();
+        let mut body = v_flex().w_full().gap(px(SPACE_SM)).pb(px(SPACE_LG));
+        if let Some(index) = turn.user
+            && let Some(Entry::User { text, .. }) = entries.get(index)
+        {
+            body = body.child(
+                div()
+                    .w_full()
+                    .rounded(px(8.))
+                    .bg(wash(0.06, cx))
+                    .p(px(10.))
+                    .text_size(ui(13.))
+                    .child(text.to_string()),
+            );
+        }
+        for index in turn.items {
+            let Some(entry) = entries.get(index) else {
+                continue;
+            };
+            body = match entry {
+                Entry::Assistant { markdown, .. } => body.child(
+                    MarkdownElement::new(markdown.clone(), Self::message_style(window, cx))
+                        .code_block_renderer(plain_code_block_renderer()),
+                ),
+                Entry::Thinking(markdown) => body.child(
+                    MarkdownElement::new(markdown.clone(), Self::thought_style(window, cx))
+                        .code_block_renderer(plain_code_block_renderer()),
+                ),
+                Entry::Tool(tool) => body.child(self.render_compare_tool(tool, cx)),
+                Entry::Notice { text, is_error } => body.child(
+                    div()
+                        .w_full()
+                        .text_size(ui(12.))
+                        .text_color(if *is_error {
+                            cx.theme().status().error
+                        } else {
+                            cx.theme().colors().text_muted
+                        })
+                        .child(text.to_string()),
+                ),
+                Entry::Image { path } => body.child(
+                    div()
+                        .text_size(ui(11.))
+                        .text_color(text_faint(cx))
+                        .child(path.to_string_lossy().into_owned()),
+                ),
+                Entry::User { .. } => body,
+            };
+        }
+        body.into_any_element()
+    }
+
+    fn render_compare_body(&self, column: &CompareColumn, cx: &Context<Self>) -> impl IntoElement {
+        let id = column.id().to_string();
+        let state = self.compare_lists.get(&id).cloned().unwrap_or_else(|| {
+            let list = ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW));
+            list.set_follow_mode(FollowMode::Tail);
+            list
+        });
+        list(
+            state,
+            cx.processor(move |this, turn_index, window, cx| {
+                this.render_compare_turn(&id, turn_index, window, cx)
+            }),
+        )
+        .size_full()
+    }
+
+    fn render_compare_columns(&self, cx: &Context<Self>) -> impl IntoElement {
+        let session = self.session.read(cx);
+        let any_working = session.columns().iter().any(|column| column.working());
+        let all_finished = session.columns().iter().all(|column| !column.working());
+        let mut row = h_flex()
+            .w_full()
+            .h_full()
+            .min_h_0()
+            .items_start()
+            .gap(px(SPACE_LG))
+            .px(px(self.gutter()));
+        for (index, column) in session.columns().iter().enumerate() {
+            let input_tokens = column
+                .turn_usages()
+                .iter()
+                .map(|usage| usage.input_tokens)
+                .sum::<u64>();
+            let output_tokens = column
+                .turn_usages()
+                .iter()
+                .map(|usage| usage.output_tokens)
+                .sum::<u64>();
+            let status = if column.working() {
+                t!("Running…")
+            } else {
+                match column.status() {
+                    Some(DoneStatus::Completed) => t!("Done"),
+                    Some(DoneStatus::Errored) => t!("Failed"),
+                    Some(DoneStatus::Interrupted) => t!("Stopped"),
+                    None => t!("No result yet"),
+                }
+            };
+            let header = v_flex()
+                .w_full()
+                .gap(px(2.))
+                .pb(px(SPACE_SM))
+                .border_b_1()
+                .border_color(hairline(0.12, cx))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .gap(px(SPACE_SM))
+                        .child(
+                            div()
+                                .text_size(ui(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(column.label().clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(ui(11.))
+                                .text_color(text_faint(cx))
+                                .child(status),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap(px(SPACE_SM))
+                        .text_size(ui(11.))
+                        .text_color(text_faint(cx))
+                        .child(t!("Tokens"))
+                        .child(t!(
+                            "{input} in / {output} out",
+                            input = with_separators(input_tokens),
+                            output = with_separators(output_tokens)
+                        )),
+                )
+                .when_some(column.model(), |this, model| {
+                    this.child(
+                        div()
+                            .text_size(ui(11.))
+                            .text_color(text_faint(cx))
+                            .child(model.clone()),
+                    )
+                });
+            row = row.child(
+                v_flex()
+                    .id(("compare-column", index))
+                    .h_full()
+                    .min_h_0()
+                    .flex_1()
+                    .min_w_0()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(hairline(0.12, cx))
+                    .p(px(SPACE_MD))
+                    .gap(px(SPACE_SM))
+                    .child(header)
+                    .child(self.render_compare_body(column, cx)),
+            );
+        }
+        v_flex()
+            .w_full()
+            .h_full()
+            .min_h_0()
+            .gap(px(SPACE_SM))
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .px(px(self.gutter()))
+                    .child(
+                        div()
+                            .text_size(ui(12.))
+                            .text_color(text_faint(cx))
+                            .child(t!("Compare agents")),
+                    )
+                    .when(any_working, |this| {
+                        this.child(
+                            div()
+                                .id("stop-comparison")
+                                .text_size(ui(12.))
+                                .text_color(cx.theme().status().error)
+                                .cursor_pointer()
+                                .child(t!("Stop comparison"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.session
+                                        .update(cx, |session, cx| session.stop_columns(cx));
+                                })),
+                        )
+                    })
+                    .when(all_finished && !any_working, |this| {
+                        this.child(
+                            div()
+                                .text_size(ui(12.))
+                                .text_color(text_faint(cx))
+                                .child(t!("All agents finished")),
+                        )
+                    }),
+            )
+            .child(row)
+    }
+
     fn render_transcript(&self, cx: &Context<Self>) -> impl IntoElement {
         let container = self.container_bounds.clone();
-        div()
+        let mut root = div()
             .relative()
             .flex_1()
             .min_h_0()
@@ -3604,21 +4047,24 @@ impl ChatView {
                 )
                 .absolute()
                 .size_full(),
+            );
+        if self.subagent.is_none() && !self.session.read(cx).columns().is_empty() {
+            return root.child(self.render_compare_columns(cx));
+        }
+        root = root.child(
+            list(
+                self.list.clone(),
+                cx.processor(|this, turn_index, window, cx| {
+                    this.render_turn(turn_index, window, cx)
+                }),
             )
-            .child(
-                list(
-                    self.list.clone(),
-                    cx.processor(|this, turn_index, window, cx| {
-                        this.render_turn(turn_index, window, cx)
-                    }),
-                )
-                .size_full(),
-            )
-            .when(self.show_scroll_button, |this| {
-                this.child(self.render_scroll_button(cx))
-            })
-            .children(self.render_outline(cx))
-            .children(self.render_timeline(cx))
+            .size_full(),
+        );
+        root.when(self.show_scroll_button, |this| {
+            this.child(self.render_scroll_button(cx))
+        })
+        .children(self.render_outline(cx))
+        .children(self.render_timeline(cx))
     }
 
     fn render_subagent(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -3949,7 +4395,7 @@ mod tests {
     use super::*;
     use crate::{
         AcceptCommand, AgentKind, DismissCommands, SelectNextCommand, SelectPreviousCommand,
-        session::tests::{feed_events, new_store, run_until},
+        session::tests::{add_test_columns, feed_events, new_store, run_until},
     };
     use agent_harness::{AgentEvent, SlashCommand};
     use gpui::{KeyBinding, TestAppContext, VisualTestContext};
@@ -4085,6 +4531,47 @@ mod tests {
         subagent_view.read_with(cx, |view, cx| {
             assert_eq!(view.title(cx), "scan the repo");
             assert_eq!(view.entries(cx).len(), 3);
+        });
+    }
+
+    #[gpui::test]
+    async fn compare_columns_draw_as_separate_lists(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            workspace::AppState::test(cx);
+            editor::init(cx);
+        });
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        store.update(cx, |store, _| store.skip_plan_usage());
+        let project = project::Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+        });
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        let chat = workspace.update_in(cx, |workspace, window, cx| {
+            let weak = cx.entity().downgrade();
+            let chat = cx.new(|cx| {
+                ChatView::new(session.clone(), store.clone(), project.clone(), weak, window, cx)
+            });
+            workspace.add_item_to_active_pane(Box::new(chat.clone()), None, true, window, cx);
+            chat
+        });
+        add_test_columns(&session, cx);
+        cx.run_until_parked();
+        chat.read_with(cx, |chat, _| {
+            assert_eq!(chat.compare_turns.len(), 2);
+            assert_eq!(chat.compare_lists.len(), 2);
+            assert!(
+                chat.compare_turns
+                    .values()
+                    .all(|turns| turns.len() == 1 && turns[0].items.len() == 1)
+            );
+        });
+        cx.update(|window, cx| {
+            drop(window.draw(cx));
         });
     }
 

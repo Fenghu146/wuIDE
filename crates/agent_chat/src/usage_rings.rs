@@ -130,7 +130,7 @@ pub(crate) fn usage_chip(fraction: Option<f32>, cx: &App) -> gpui::Div {
     ring_chip_content(fraction, arc, text, cx)
 }
 
-fn with_separators(count: u64) -> String {
+pub(crate) fn with_separators(count: u64) -> String {
     let digits = count.to_string();
     let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, digit) in digits.chars().enumerate() {
