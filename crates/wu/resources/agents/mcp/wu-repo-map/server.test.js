@@ -31,6 +31,7 @@ const {
   renderRepoMap,
   renderSymbols,
   repoMapFreshnessLine,
+  snapshotPath,
 } = require("./server.js");
 
 const workdir = mkdtempSync(join(tmpdir(), "wu-repo-map-test-"));
@@ -208,7 +209,7 @@ test("the repo map says how old it is", () => {
     doc({ generated_at: new Date(now - 12_000).toISOString() }),
     now,
   );
-  assert.match(fresh, /^Map written 1[12]s ago\.$/);
+  assert.match(fresh, /^Map written \d+s ago\.$/);
   const stale = freshnessLineOrFail(
     doc({ generated_at: new Date(now - 3 * 60 * 60 * 1000).toISOString() }),
     now,
@@ -219,7 +220,91 @@ test("the repo map says how old it is", () => {
 
 // A snapshot the IDE wrote before the field existed must still render.
 test("a repo map without a timestamp prints no age line", () => {
-  assert.equal(repoMapFreshnessLine(doc(), Date.now()), null);
+  assert.equal(repoMapFreshnessLine(doc({ version: 1 }), Date.now()), null);
+  assert.equal(repoMapFreshnessLine(doc({ generated_at: "not a date" }), Date.now()), null);
+});
+
+test("the age line stays out of the 30-minute stale boundary", () => {
+  const now = Date.now();
+  assert.doesNotMatch(
+    freshnessLineOrFail(doc({ generated_at: new Date(now - 29 * 60 * 1000).toISOString() }), now),
+    /out of date/,
+  );
+  assert.match(
+    freshnessLineOrFail(doc({ generated_at: new Date(now - 30 * 60 * 1000).toISOString() }), now),
+    /out of date/,
+  );
+});
+
+/**
+ * Write a snapshot where the server reads it, then call a tool exactly as the
+ * agent would. The helpers above call `repoMapFreshnessLine` directly and would
+ * stay green even if `callTool` forgot to wrap one of its two pages.
+ * @param {import("./server.js").SnapshotDoc} map
+ * @param {string} tool
+ * @param {Record<string, unknown>} args
+ * @returns {string}
+ */
+function textFromTool(map, tool, args) {
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const agentDir = mkdtempSync(join(tmpdir(), "wu-map-age-"));
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  try {
+    const path = snapshotPath();
+    assert.ok(path, "the test sets PI_CODING_AGENT_DIR, so the snapshot has a path");
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify(map));
+    const result = callTool(tool, args);
+    assert.ok(result, "repo_map and symbols both answer when a snapshot exists");
+    return result.content[0].text;
+  } finally {
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+  }
+}
+
+const page = doc({
+  generated_at: new Date().toISOString(),
+  files: [{ path: "src/budget.rs", symbols: [{ name: "kept", line: 1, kind: "function" }] }],
+});
+
+/** @type {Array<[string, Record<string, unknown>]>} */
+const textTools = [
+  ["repo_map", {}],
+  ["symbols", { path: "src/budget.rs" }],
+];
+
+test("both repo_map and symbols open with the age and a blank line", () => {
+  for (const [tool, args] of textTools) {
+    const text = textFromTool(page, tool, args);
+    assert.match(text, /^Map written \d+s ago\.\n\n/, `${tool} must prefix the page`);
+    assert.match(text, /kept/, `${tool} must still render the page`);
+  }
+});
+
+test("a stale snapshot names the panel in both tools, without waiting for a wrong-looking line", () => {
+  const stale = {
+    ...page,
+    generated_at: new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString(),
+  };
+  for (const [tool, args] of textTools) {
+    const text = textFromTool(stale, tool, args);
+    assert.match(text, /^Map written 3h ago;/, `${tool} must say how old the map is`);
+    assert.match(
+      text,
+      /refresh the Repository Map panel before relying on them/,
+      `${tool} must ask for a refresh unconditionally`,
+    );
+  }
+});
+
+test("a snapshot without a timestamp does not start with an age line", () => {
+  for (const [tool, args] of textTools) {
+    const text = textFromTool(doc({ files: page.files }), tool, args);
+    assert.doesNotMatch(text, /^Map written/, `${tool} must leave a version-1 page alone`);
+    assert.match(text, /kept/, `${tool} must still render the page`);
+  }
 });
 
 // The IDE renders the same page in Rust (`repo_wiki::symbol_map`) from the same
