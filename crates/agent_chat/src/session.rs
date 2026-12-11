@@ -394,6 +394,15 @@ pub struct RetainedItem {
     pub summary: String,
 }
 
+/// Token usage measured for one user turn, shown beside that turn on the
+/// session timeline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnUsage {
+    pub turn: usize,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
 const MAX_RETAINED_ITEMS: usize = 12;
 const MAX_SUMMARY_CHARS: usize = 120;
 const MAX_ACTIVE_FILES: usize = 40;
@@ -453,6 +462,54 @@ pub fn bounded_snapshot(mut snapshot: ContextSnapshot) -> ContextSnapshot {
     snapshot
 }
 
+const MAX_SNAPSHOTS_PER_SESSION: usize = 8;
+const MAX_SESSION_SNAPSHOT_BYTES: usize = 256 * 1024;
+
+impl ContextSnapshot {
+    fn estimated_bytes(&self) -> usize {
+        serde_json::to_vec(self).map(|json| json.len()).unwrap_or(0)
+    }
+
+    /// A tombstone keeps the fact that something happened, but none of the
+    /// detail that is expensive to keep on disk.
+    pub(crate) fn is_tombstone(&self) -> bool {
+        self.retained.is_empty()
+            && self.active_files.is_empty()
+            && self.compact_mode.is_none()
+            && self.branch.is_none()
+    }
+}
+
+/// Keep the per-session history bounded. The oldest snapshots lose their
+/// detail first; only an over-budget list of tombstones drops a marker.
+pub fn append_snapshot(snapshots: &mut Vec<ContextSnapshot>, snapshot: ContextSnapshot) {
+    snapshots.push(bounded_snapshot(snapshot));
+    while snapshots.len() > MAX_SNAPSHOTS_PER_SESSION {
+        let oldest_tombstone = snapshots
+            .iter()
+            .position(ContextSnapshot::is_tombstone)
+            .unwrap_or(0);
+        snapshots.remove(oldest_tombstone);
+    }
+    while snapshots.len() > 1
+        && snapshots
+            .iter()
+            .map(ContextSnapshot::estimated_bytes)
+            .sum::<usize>()
+            > MAX_SESSION_SNAPSHOT_BYTES
+    {
+        match snapshots.iter().position(|entry| !entry.is_tombstone()) {
+            Some(index) => {
+                let tombstone = snapshots[index].clone().to_tombstone();
+                snapshots[index] = tombstone;
+            }
+            None => {
+                snapshots.remove(0);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionMetadata {
     pub id: String,
@@ -471,6 +528,12 @@ pub struct SessionMetadata {
     pub settings: RunSettings,
     #[serde(default)]
     pub context: Option<ContextSnapshot>,
+    /// Bounded history of compactions and manual snapshots for the timeline.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snapshots: Vec<ContextSnapshot>,
+    /// Token usage measured for each user turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turn_usages: Vec<TurnUsage>,
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
@@ -515,6 +578,8 @@ impl SessionMetadata {
             native_session_id: None,
             settings,
             context: None,
+            snapshots: Vec::new(),
+            turn_usages: Vec::new(),
             pinned: false,
             parent_id: None,
             side_chat: false,
@@ -1336,6 +1401,21 @@ impl AgentSession {
 
     pub fn context(&self) -> Option<ContextSnapshot> {
         self.metadata.context.clone()
+    }
+
+    /// Record a context snapshot on demand. The model itself lives in
+    /// `metadata.settings`, which is already persisted with the session.
+    pub fn capture_snapshot_now(&mut self, active_files: Vec<String>, cx: &mut Context<Self>) {
+        let mut snapshot = self.metadata.context.clone().unwrap_or_default();
+        snapshot.manual = true;
+        snapshot.before_tokens = None;
+        snapshot.captured_at = now();
+        snapshot.active_files = active_files;
+        snapshot.branch = self.metadata.branch.clone();
+        append_snapshot(&mut self.metadata.snapshots, snapshot);
+        self.save_metadata(cx);
+        self.push_notice(n!("Context snapshot saved.").into(), false, cx);
+        cx.notify();
     }
 
     /// Model and effort are launch flags: a change takes effect by resuming in a new process.
@@ -2285,6 +2365,10 @@ impl AgentSession {
                     context.tokens = tokens;
                 }
                 self.metadata.context = Some(bounded_snapshot(context));
+                append_snapshot(
+                    &mut self.metadata.snapshots,
+                    self.metadata.context.clone().unwrap_or_default(),
+                );
                 self.save_metadata(cx);
                 self.push_notice(n!("Context compacted.").into(), false, cx);
             }
@@ -2304,8 +2388,35 @@ impl AgentSession {
             AgentEvent::AvailableCommands { commands } => {
                 self.available_commands = commands;
             }
-            AgentEvent::Usage { .. }
-            | AgentEvent::InputRequested { .. }
+            AgentEvent::Usage {
+                input_tokens,
+                output_tokens,
+            } => {
+                let turn = self
+                    .transcript
+                    .entries
+                    .iter()
+                    .filter(|entry| matches!(entry, Entry::User { .. }))
+                    .count()
+                    .saturating_sub(1);
+                if let Some(usage) = self
+                    .metadata
+                    .turn_usages
+                    .last_mut()
+                    .filter(|usage| usage.turn == turn)
+                {
+                    usage.input_tokens = input_tokens;
+                    usage.output_tokens = output_tokens;
+                } else {
+                    self.metadata.turn_usages.push(TurnUsage {
+                        turn,
+                        input_tokens,
+                        output_tokens,
+                    });
+                }
+                self.save_metadata(cx);
+            }
+            AgentEvent::InputRequested { .. }
             | AgentEvent::InputResolved { .. }
             | AgentEvent::UserMessage { .. } => {}
             AgentEvent::Subagent {
@@ -4691,6 +4802,52 @@ pub(crate) mod tests {
         assert_eq!(tombstone.captured_at, 99);
     }
 
+    #[test]
+    fn snapshot_history_keeps_eight_markers() {
+        let mut snapshots = Vec::new();
+        for index in 0..12 {
+            append_snapshot(
+                &mut snapshots,
+                ContextSnapshot {
+                    tokens: Some(index),
+                    retained: vec![RetainedItem {
+                        kind: RetainedKind::Task,
+                        summary: "kept".into(),
+                    }],
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(snapshots.len(), 8);
+        assert_eq!(snapshots.first().and_then(|entry| entry.tokens), Some(4));
+        assert_eq!(snapshots.last().and_then(|entry| entry.tokens), Some(11));
+    }
+
+    #[test]
+    fn snapshot_history_tombstones_the_oldest_detail_under_pressure() {
+        let mut snapshots = Vec::new();
+        for index in 0..40 {
+            append_snapshot(
+                &mut snapshots,
+                ContextSnapshot {
+                    tokens: Some(index),
+                    retained: vec![RetainedItem {
+                        kind: RetainedKind::CodeEdit,
+                        summary: "x".repeat(MAX_SUMMARY_CHARS),
+                    }],
+                    active_files: (0..MAX_ACTIVE_FILES)
+                        .map(|file| format!("src/{}/{file}.rs", "nested".repeat(200)))
+                        .collect(),
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(snapshots.iter().any(|entry| entry.is_tombstone()));
+        assert!(snapshots.last().is_some_and(|entry| !entry.is_tombstone()));
+        let bytes: usize = snapshots.iter().map(ContextSnapshot::estimated_bytes).sum();
+        assert!(bytes <= MAX_SESSION_SNAPSHOT_BYTES);
+    }
+
     /// The fake Claude CLI shared with `agent_harness`, built on first use.
     fn fake_claude() -> PathBuf {
         agent_fixtures::fake_claude().to_path_buf()
@@ -6607,6 +6764,14 @@ pub(crate) mod tests {
             assert_eq!(
                 session.metadata().native_session_id.as_deref(),
                 Some("sess-1")
+            );
+            assert_eq!(
+                session.metadata().turn_usages,
+                [TurnUsage {
+                    turn: 0,
+                    input_tokens: 10,
+                    output_tokens: 20,
+                }]
             );
             let summary: Vec<String> = session
                 .entries()

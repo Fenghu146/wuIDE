@@ -1,14 +1,15 @@
 use super::{ChatView, ui};
 use crate::{
-    chat_style::{ink, popover_card},
-    session::Entry,
+    chat_style::{accent, ink, popover_card},
+    session::{ContextSnapshot, Entry, TurnUsage},
 };
+use agent_harness::ToolCall;
 use gpui::{
     Anchor, AnyElement, Context, IntoElement, ListOffset, ParentElement, SharedString, Styled,
     anchored, deferred, div, px,
 };
 use i18n::t;
-use ui::prelude::*;
+use ui::{Tooltip, prelude::*};
 
 const MIN_CONTAINER_WIDTH: f32 = 768.;
 const PREVIEW_PROMPT_CHARS: usize = 160;
@@ -18,6 +19,32 @@ const TICK_GAP: f32 = 3.;
 const RAIL_VERTICAL_MARGIN: f32 = 24.;
 const MAX_RAIL_TICKS: usize = 12;
 const READING_INSET: f32 = 16.;
+const TIMELINE_MIN_CONTAINER_WIDTH: f32 = 900.;
+const TIMELINE_RAIL_WIDTH: f32 = 26.;
+const TIMELINE_MARKER_SLOT: f32 = 16.;
+const TIMELINE_MARKER_GAP: f32 = 3.;
+const MAX_TIMELINE_MARKERS: usize = 16;
+
+#[derive(Clone)]
+enum TimelineMarkerKind {
+    Turn {
+        prompt: String,
+        usage: Option<TurnUsage>,
+    },
+    Tool {
+        name: String,
+    },
+    Snapshot {
+        snapshot: ContextSnapshot,
+    },
+}
+
+#[derive(Clone)]
+struct TimelineMarker {
+    at: i64,
+    entry_index: Option<usize>,
+    kind: TimelineMarkerKind,
+}
 
 struct Tick {
     entry_index: usize,
@@ -79,6 +106,178 @@ fn tick_buckets(count: usize, capacity: usize) -> Vec<(usize, usize)> {
     (0..capacity)
         .map(|bucket| (bucket * count / capacity, (bucket + 1) * count / capacity))
         .collect()
+}
+
+fn tool_name(call: &ToolCall) -> String {
+    match call {
+        ToolCall::Exec { .. } => "Exec",
+        ToolCall::ReadFile { .. } => "ReadFile",
+        ToolCall::WriteFile { .. } => "WriteFile",
+        ToolCall::EditFile { .. } => "EditFile",
+        ToolCall::ApplyPatch { .. } => "ApplyPatch",
+        ToolCall::Search { .. } => "Search",
+        ToolCall::Glob { .. } => "Glob",
+        ToolCall::WebFetch { .. } => "WebFetch",
+        ToolCall::WebSearch { .. } => "WebSearch",
+        ToolCall::Todo { .. } => "Todo",
+        ToolCall::Mcp { tool, .. } => tool.as_str(),
+        ToolCall::Unknown { name, .. } => name.as_str(),
+    }
+    .to_string()
+}
+
+fn timeline_markers(
+    entries: &[Entry],
+    snapshots: &[ContextSnapshot],
+    usages: &[TurnUsage],
+) -> Vec<TimelineMarker> {
+    let mut markers = Vec::new();
+    let mut last_at = 0;
+    let mut turn = 0;
+    for (index, entry) in entries.iter().enumerate() {
+        match entry {
+            Entry::User { text, at, .. } => {
+                last_at = *at;
+                markers.push(TimelineMarker {
+                    at: *at,
+                    entry_index: Some(index),
+                    kind: TimelineMarkerKind::Turn {
+                        prompt: clip(text, PREVIEW_PROMPT_CHARS),
+                        usage: usages.iter().find(|usage| usage.turn == turn).cloned(),
+                    },
+                });
+                turn += 1;
+            }
+            Entry::Assistant { at, .. } => {
+                if *at > 0 {
+                    last_at = *at;
+                }
+            }
+            Entry::Tool(tool) => markers.push(TimelineMarker {
+                at: last_at,
+                entry_index: Some(index),
+                kind: TimelineMarkerKind::Tool {
+                    name: tool_name(&tool.call),
+                },
+            }),
+            _ => {}
+        }
+    }
+    for snapshot in snapshots {
+        markers.push(TimelineMarker {
+            at: snapshot.captured_at,
+            entry_index: None,
+            kind: TimelineMarkerKind::Snapshot {
+                snapshot: snapshot.clone(),
+            },
+        });
+    }
+    markers.sort_by_key(|marker| marker.at);
+    markers
+}
+
+fn timeline_slots(height: f32) -> usize {
+    let usable = (height - 2. * RAIL_VERTICAL_MARGIN).max(TIMELINE_MARKER_SLOT);
+    (((usable + TIMELINE_MARKER_GAP) / (TIMELINE_MARKER_SLOT + TIMELINE_MARKER_GAP)).floor()
+        as usize)
+        .clamp(1, MAX_TIMELINE_MARKERS)
+}
+
+fn snapshot_card(kind: &TimelineMarkerKind, cx: &gpui::App) -> impl IntoElement {
+    let colors = cx.theme().colors();
+    let card = popover_card(cx).w(px(360.)).p(px(10.)).gap(px(6.));
+    let TimelineMarkerKind::Snapshot { snapshot } = kind else {
+        return card.into_any_element();
+    };
+    let title: SharedString = if snapshot.before_tokens.is_some() {
+        if snapshot.manual {
+            t!("Manual compaction")
+        } else {
+            t!("Automatic compaction")
+        }
+    } else {
+        t!("Context snapshot")
+    };
+    let mut card = card.child(
+        div()
+            .text_size(ui(12.))
+            .text_color(colors.text)
+            .child(title),
+    );
+    if let Some(before) = snapshot.before_tokens {
+        card = card.child(
+            div()
+                .text_size(ui(11.))
+                .text_color(colors.text_muted)
+                .child(t!("Before: {tokens} tokens", tokens = before)),
+        );
+    }
+    if let Some(tokens) = snapshot.tokens {
+        card = card.child(
+            div()
+                .text_size(ui(11.))
+                .text_color(colors.text_muted)
+                .child(t!("Now: {tokens} tokens", tokens = tokens)),
+        );
+    }
+    if snapshot.is_tombstone() {
+        let label = if snapshot.before_tokens.is_some() {
+            t!("Compacted here")
+        } else {
+            t!("Snapshot recorded here")
+        };
+        return card
+            .child(
+                div()
+                    .text_size(ui(11.))
+                    .text_color(colors.text_muted)
+                    .child(label),
+            )
+            .into_any_element();
+    }
+    if !snapshot.retained.is_empty() {
+        card = card.child(
+            div()
+                .text_size(ui(11.))
+                .text_color(colors.text_muted)
+                .child(t!("Kept")),
+        );
+        for item in &snapshot.retained {
+            card = card.child(
+                div()
+                    .text_size(ui(11.))
+                    .text_color(colors.text)
+                    .child(format!("{:?}: {}", item.kind, item.summary)),
+            );
+        }
+    }
+    if !snapshot.active_files.is_empty() {
+        card = card.child(
+            div()
+                .text_size(ui(11.))
+                .text_color(colors.text_muted)
+                .child(t!("Active files")),
+        );
+        for file in snapshot.active_files.iter().take(8) {
+            card = card.child(
+                div()
+                    .text_size(ui(11.))
+                    .text_color(colors.text)
+                    .child(file.clone()),
+            );
+        }
+    }
+    if let Some(branch) = &snapshot.branch {
+        card = card.child(
+            h_flex()
+                .gap(px(4.))
+                .text_size(ui(11.))
+                .text_color(colors.text_muted)
+                .child(t!("Branch"))
+                .child(branch.clone()),
+        );
+    }
+    card.into_any_element()
 }
 
 impl ChatView {
@@ -225,5 +424,221 @@ impl ChatView {
                 }))
                 .into_any_element(),
         )
+    }
+
+    fn jump_to_turn_of_entry(&mut self, entry_index: usize, cx: &mut Context<Self>) {
+        let Some(turn_index) = self
+            .turns
+            .iter()
+            .position(|turn| turn.user == Some(entry_index) || turn.items.contains(&entry_index))
+        else {
+            return;
+        };
+        self.list.scroll_to(ListOffset {
+            item_ix: turn_index,
+            offset_in_item: px(0.),
+        });
+        cx.notify();
+    }
+
+    pub(super) fn render_timeline(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let container = self.container_bounds.get()?;
+        if f32::from(container.size.width) < TIMELINE_MIN_CONTAINER_WIDTH {
+            return None;
+        }
+        let session = self.session.read(cx);
+        let snapshots = session.metadata().snapshots.clone();
+        let usages = session.metadata().turn_usages.clone();
+        let markers = timeline_markers(self.entries(cx), &snapshots, &usages);
+        if markers.len() < 2 {
+            return None;
+        }
+        let buckets = tick_buckets(markers.len(), timeline_slots(f32::from(container.size.height)));
+        let hovered = self.timeline_hover;
+        let selected = self.timeline_selection;
+        let colors = cx.theme().colors();
+        let muted = ink(0.32, cx);
+        let lit = colors.text;
+        let accent_color = accent(cx);
+
+        Some(
+            v_flex()
+                .absolute()
+                .right(px(12.))
+                .top_0()
+                .bottom_0()
+                .w(px(TIMELINE_RAIL_WIDTH))
+                .items_end()
+                .justify_center()
+                .gap(px(TIMELINE_MARKER_GAP))
+                .children(buckets.into_iter().enumerate().map(|(bucket, (start, end))| {
+                    let representative = selected
+                        .filter(|selected| *selected >= start && *selected < end)
+                        .or_else(|| hovered.filter(|hover| *hover >= start && *hover < end))
+                        .unwrap_or(start);
+                    let marker = markers[representative].clone();
+                    let entry_index = marker.entry_index;
+                    let tooltip: SharedString = match &marker.kind {
+                        TimelineMarkerKind::Turn {
+                            prompt,
+                            usage: Some(usage),
+                        } => format!(
+                            "{} · {}",
+                            prompt,
+                            t!(
+                                "{input} in / {output} out",
+                                input = usage.input_tokens,
+                                output = usage.output_tokens
+                            )
+                        )
+                        .into(),
+                        TimelineMarkerKind::Turn { prompt, .. } => prompt.clone().into(),
+                        TimelineMarkerKind::Tool { name } => name.clone().into(),
+                        TimelineMarkerKind::Snapshot { snapshot } => {
+                            if snapshot.is_tombstone() {
+                                t!("Compacted here")
+                            } else {
+                                t!("Context snapshot")
+                            }
+                        }
+                    };
+                    let click_kind = marker.kind.clone();
+                    let card_kind = marker.kind.clone();
+                    let is_hovered = hovered == Some(bucket);
+                    let is_selected = selected == Some(bucket);
+                    let shape = match &marker.kind {
+                        TimelineMarkerKind::Turn { .. } => div()
+                            .h(px(10.))
+                            .w(px(3.))
+                            .rounded(px(1.))
+                            .bg(if is_hovered || is_selected { lit } else { muted }),
+                        TimelineMarkerKind::Tool { .. } => div()
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(if is_hovered || is_selected {
+                                accent_color
+                            } else {
+                                muted
+                            }),
+                        TimelineMarkerKind::Snapshot { snapshot } if snapshot.is_tombstone() => {
+                            div()
+                                .size(px(7.))
+                                .rounded(px(1.))
+                                .border_1()
+                                .border_color(muted)
+                        }
+                        TimelineMarkerKind::Snapshot { .. } => div()
+                            .size(px(9.))
+                            .rounded(px(1.))
+                            .bg(if is_hovered || is_selected {
+                                lit
+                            } else {
+                                accent_color
+                            }),
+                    };
+                    div()
+                        .id(("agent-timeline", bucket))
+                        .relative()
+                        .h(px(TIMELINE_MARKER_SLOT))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .cursor_pointer()
+                        .tooltip(Tooltip::text(tooltip))
+                        .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
+                            if *hovering {
+                                this.timeline_hover = Some(bucket);
+                            } else if this.timeline_hover == Some(bucket) {
+                                this.timeline_hover = None;
+                            }
+                            cx.notify();
+                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            match &click_kind {
+                                TimelineMarkerKind::Snapshot { .. } => {
+                                    this.timeline_selection =
+                                        (this.timeline_selection != Some(bucket)).then_some(bucket);
+                                }
+                                _ => {
+                                    if let Some(entry_index) = entry_index {
+                                        this.jump_to_turn_of_entry(entry_index, cx);
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        }))
+                        .child(shape)
+                        .when(is_selected, |this| {
+                            this.child(deferred(
+                                anchored()
+                                    .anchor(Anchor::RightCenter)
+                                    .snap_to_window_with_margin(px(8.))
+                                    .child(
+                                        div().pr(px(24.)).child(snapshot_card(&card_kind, cx)),
+                                    ),
+                            ))
+                        })
+                }))
+                .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{ToolEntry, ToolStatus};
+
+    #[test]
+    fn timeline_markers_order_turns_tools_and_snapshots_by_time() {
+        let entries = vec![
+            Entry::User {
+                text: "first".into(),
+                at: 10,
+                attachments: Vec::new(),
+                skills: Vec::new(),
+                undelivered: false,
+            },
+            Entry::Tool(ToolEntry {
+                id: "tool-1".into(),
+                call: ToolCall::Exec {
+                    command: "ls".into(),
+                },
+                status: ToolStatus::Completed,
+                output: None,
+                diff: None,
+            }),
+            Entry::User {
+                text: "second".into(),
+                at: 30,
+                attachments: Vec::new(),
+                skills: Vec::new(),
+                undelivered: false,
+            },
+        ];
+        let snapshots = vec![ContextSnapshot {
+            captured_at: 20,
+            before_tokens: Some(100),
+            manual: true,
+            ..Default::default()
+        }];
+        let usages = vec![TurnUsage {
+            turn: 0,
+            input_tokens: 10,
+            output_tokens: 5,
+        }];
+        let markers = timeline_markers(&entries, &snapshots, &usages);
+        assert_eq!(markers.len(), 4);
+        assert!(matches!(
+            markers[0].kind,
+            TimelineMarkerKind::Turn {
+                usage: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(markers[1].kind, TimelineMarkerKind::Tool { .. }));
+        assert!(matches!(markers[2].kind, TimelineMarkerKind::Snapshot { .. }));
+        assert!(matches!(markers[3].kind, TimelineMarkerKind::Turn { .. }));
     }
 }
