@@ -39,24 +39,27 @@ On macOS and Linux you can also run:
 curl -fsSL https://raw.githubusercontent.com/Fenghu146/wuIDE/main/script/install.sh | sh
 ```
 
-### The builds are not code-signed
+### Install on macOS in three steps
 
-There is no Apple Developer certificate and no Windows code-signing certificate behind these releases, so both platforms will warn you the first time:
+These releases have no Apple Developer certificate, so macOS Gatekeeper blocks the first open.
 
-- **macOS** blocks the app after download. Either open it once and then allow it under **System Settings → Privacy & Security → Open Anyway**, or clear the quarantine flag:
+1. **Download.** Get the disk image for your Mac from the [releases page](https://github.com/Fenghu146/wuIDE/releases/latest), open it, and drag WuIDE into `/Applications`.
 
-  ```sh
-  xattr -d com.apple.quarantine /Applications/IDE.app
-  ```
+2. **Clear the quarantine attribute or use Open Anyway.** Run this command in Terminal, then open WuIDE normally:
 
-- **Windows** shows a SmartScreen warning. Click **More info**, then **Run anyway**.
+   ```sh
+   xattr -dr com.apple.quarantine /Applications/WuIDE.app
+   ```
 
-Because the binaries are unsigned, **verify the SHA-256 of the file you downloaded** before running it. Every release asset carries a digest that GitHub reports on the release page; compare it locally:
+   Without Terminal: open WuIDE once (you will see a "can't be opened" or "Apple could not verify" message), then go to **System Settings → Privacy & Security → Open Anyway** and confirm.
 
-```sh
-shasum -a 256 IDE-aarch64.dmg        # macOS
-sha256sum IDE-x86_64.exe             # Linux
-```
+3. **Verify SHA-256.** Every release asset carries a digest on the release page; compare it locally. Do this between steps 1 and 2 if you want to check the file before opening it:
+
+   ```sh
+   shasum -a 256 IDE-aarch64.dmg
+   ```
+
+Windows releases are unsigned too: SmartScreen shows a warning on first launch. Click **More info**, then **Run anyway**.
 
 See [docs/INSTALL.md](./docs/INSTALL.md) for the per-platform details.
 

@@ -39,24 +39,27 @@ WuIDE 是一款用 Rust 编写的快速原生代码编辑器，界面简洁现�
 curl -fsSL https://raw.githubusercontent.com/Fenghu146/wuIDE/main/script/install.sh | sh
 ```
 
-### 构建产物没有代码签名
+### macOS 安装三步走
 
-这些发行版背后没有 Apple 开发者证书，也没有 Windows 代码签名证书，所以两个平台第一次打开都会拦一下：
+这些发行版没有 Apple 开发者证书，所以 macOS Gatekeeper 会在首次打开时拦截。
 
-- **macOS** 下载后会被拦。要么先打开一次，然后到 **系统设置 → 隐私与安全性 → 仍要打开** 放行；要么清掉隔离属性：
+1. **下载。** 从 [releases 页面](https://github.com/Fenghu146/wuIDE/releases/latest)下载适合你 Mac 的磁盘镜像，打开后把 WuIDE 拖进 `/Applications`。
 
-  ```sh
-  xattr -d com.apple.quarantine /Applications/IDE.app
-  ```
+2. **清除隔离属性，或用“仍要打开”放行。** 在终端运行下面的命令，然后正常打开 WuIDE：
 
-- **Windows** 会弹 SmartScreen。点 **更多信息**，再点 **仍要运行**。
+   ```sh
+   xattr -dr com.apple.quarantine /Applications/WuIDE.app
+   ```
 
-正因为没有签名，**运行前请核对下载文件的 SHA-256**。每个发行资产都有 GitHub 在 release 页上给出的 digest，本地比对一下：
+   不用终端也可以：先打开一次 WuIDE（会提示“无法打开”或“Apple 无法验证”），然后到 **系统设置 → 隐私与安全性 → 仍要打开**，确认即可。
 
-```sh
-shasum -a 256 IDE-aarch64.dmg        # macOS
-sha256sum IDE-x86_64.exe             # Linux
-```
+3. **核对 SHA-256。** 每个发行资产在 release 页面上都有 digest，请在本地比对。如果想先校验再打开，可以在第 1 步和第 2 步之间做这一步：
+
+   ```sh
+   shasum -a 256 IDE-aarch64.dmg
+   ```
+
+Windows 发行版同样没有签名：首次启动会弹 SmartScreen，点 **更多信息**，再点 **仍要运行**。
 
 各平台的细节见 [docs/INSTALL.md](./docs/INSTALL.md)。
 
