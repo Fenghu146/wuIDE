@@ -15,6 +15,8 @@ const MAX_SELECTION_CHARS: usize = 8_000;
 const MAX_EXCERPT_CHARS: usize = 4_000;
 /// Buffer rows of context included around the diagnostics target.
 const DIAGNOSTIC_CONTEXT_ROWS: u32 = 8;
+/// A snapshot longer than this makes the prompt harder to read than the file.
+const DIAGNOSTIC_SNAPSHOT_LIMIT: usize = 20;
 
 /// Opens an agent chat that asks about the first non-empty selection of the
 /// active editor. Does nothing when no editor is focused or the selection is
@@ -40,6 +42,153 @@ pub fn fix_diagnostics(
     if let Some(prompt) = diagnostics_prompt(workspace, cx) {
         crate::agent_panel::open_chat_with_prompt(workspace, prompt, window, cx);
     }
+}
+
+/// Opens an agent chat that asks to fix one diagnostic from the Problems panel.
+/// The citation is pasted in full; source lines and the file's other diagnostics
+/// are added when that file is open in the project.
+pub fn fix_diagnostic_with_agent(
+    workspace: &mut Workspace,
+    citation: DiagnosticCitation,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let context = diagnostic_context(workspace, &citation, cx);
+    let prompt = build_diagnostic_prompt(&citation, context.as_ref());
+    crate::agent_panel::open_chat_with_prompt(workspace, prompt, window, cx);
+}
+
+struct DiagnosticContext {
+    excerpt: String,
+    language: Option<String>,
+    snapshot: Vec<String>,
+}
+
+fn diagnostic_context(
+    workspace: &Workspace,
+    citation: &DiagnosticCitation,
+    cx: &App,
+) -> Option<DiagnosticContext> {
+    let project = workspace.project().read(cx);
+    let project_path = project.project_path_for_absolute_path(&citation.path, cx)?;
+    let buffer = project.get_open_buffer(&project_path, cx)?;
+    let buffer = buffer.read(cx);
+    let snapshot = buffer.snapshot();
+    let max_row = snapshot.max_point().row;
+    let target_row = citation.line.saturating_sub(1).min(max_row);
+    let excerpt_start_row = target_row.saturating_sub(DIAGNOSTIC_CONTEXT_ROWS);
+    let excerpt_end_row = target_row.saturating_add(DIAGNOSTIC_CONTEXT_ROWS).min(max_row);
+    let excerpt: String = snapshot
+        .text_for_range(
+            Point {
+                row: excerpt_start_row,
+                column: 0,
+            }..Point {
+                row: excerpt_end_row,
+                column: snapshot.line_len(excerpt_end_row),
+            },
+        )
+        .collect();
+    let other_diagnostics = buffer
+        .buffer_diagnostics(None)
+        .into_iter()
+        .filter_map(|entry| {
+            let start = entry.range.start.to_point(&snapshot);
+            if start.row == target_row
+                && start.column + 1 == citation.column
+                && entry.diagnostic.message.as_str() == citation.message
+            {
+                return None;
+            }
+            Some(
+                t!(
+                    "line {line}, column {column} [{severity}] {message}",
+                    line = start.row + 1,
+                    column = start.column + 1,
+                    severity = severity_name(entry.diagnostic.severity),
+                    message = entry.diagnostic.message.as_str(),
+                )
+                .to_string(),
+            )
+        })
+        .take(DIAGNOSTIC_SNAPSHOT_LIMIT)
+        .collect();
+    Some(DiagnosticContext {
+        excerpt: clip_excerpt(&excerpt, MAX_EXCERPT_CHARS),
+        language: buffer.language().map(|language| language.name().to_string()),
+        snapshot: other_diagnostics,
+    })
+}
+
+fn severity_name(severity: lsp::DiagnosticSeverity) -> &'static str {
+    match severity {
+        lsp::DiagnosticSeverity::ERROR => "error",
+        lsp::DiagnosticSeverity::WARNING => "warning",
+        lsp::DiagnosticSeverity::INFORMATION => "information",
+        lsp::DiagnosticSeverity::HINT => "hint",
+        _ => "information",
+    }
+}
+
+fn build_diagnostic_prompt(
+    citation: &DiagnosticCitation,
+    context: Option<&DiagnosticContext>,
+) -> String {
+    let mut prompt = t!("Fix this diagnostic:").to_string();
+    prompt.push_str(&format!(
+        "\n\n- {}",
+        t!("File: `{path}`", path = citation.path.display())
+    ));
+    prompt.push_str(&format!(
+        "\n- {}",
+        t!(
+            "Line {line}, column {column}",
+            line = citation.line,
+            column = citation.column
+        )
+    ));
+    prompt.push_str(&format!(
+        "\n- {}",
+        t!("Severity: {severity}", severity = citation.severity)
+    ));
+    if let Some(code) = &citation.code {
+        prompt.push_str(&format!("\n- {}", t!("Code: {code}", code = code)));
+    }
+    prompt.push_str(&format!(
+        "\n- {}",
+        t!("Message: {message}", message = citation.message)
+    ));
+    if let Some(context) = context {
+        if !context.excerpt.trim().is_empty() {
+            prompt.push_str(&format!("\n\n{}\n\n", t!("Surrounding code:")));
+            if let Some(language) = &context.language {
+                prompt.push_str(&format!("```{language}\n"));
+            }
+            prompt.push_str(&context.excerpt);
+            if context.language.is_some() {
+                prompt.push_str("\n```");
+            }
+        }
+        if !context.snapshot.is_empty() {
+            prompt.push_str(&format!(
+                "\n\n{}\n",
+                t!("Other diagnostics in this file:")
+            ));
+            for line in &context.snapshot {
+                prompt.push_str(&format!("\n- {line}"));
+            }
+        }
+    }
+    prompt
+}
+
+fn clip_excerpt(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut clipped: String = text.chars().take(max_chars).collect();
+    clipped.push_str(&format!("\n{}", t!("… (truncated)")));
+    clipped
 }
 
 /// Appends the active editor's selection to the chat the user is looking at.
@@ -335,6 +484,7 @@ fn truncate(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn a_prompt_excerpt_is_truncated_with_a_marker() {
@@ -343,5 +493,57 @@ mod tests {
         assert_eq!(excerpt.chars().count(), MAX_SELECTION_CHARS + "\n…（已截断）".chars().count());
         assert!(excerpt.ends_with("（已截断）"));
         assert_eq!(truncate("short", MAX_SELECTION_CHARS), "short");
+    }
+
+    #[test]
+    fn a_diagnostic_prompt_carries_the_citation_and_context() {
+        let citation = DiagnosticCitation {
+            path: PathBuf::from("src/main.rs"),
+            line: 12,
+            column: 5,
+            severity: "error".to_string(),
+            code: Some("E0425".to_string()),
+            message: "cannot find value `x` in this scope".to_string(),
+        };
+        let context = DiagnosticContext {
+            excerpt: "fn main() {\n    let x = 1;\n}".to_string(),
+            language: Some("Rust".to_string()),
+            snapshot: vec!["line 20, column 1 [warning] unused import".to_string()],
+        };
+        let prompt = build_diagnostic_prompt(&citation, Some(&context));
+        assert!(prompt.contains("src/main.rs"));
+        assert!(prompt.contains("12"));
+        assert!(prompt.contains("5"));
+        assert!(prompt.contains("error"));
+        assert!(prompt.contains("E0425"));
+        assert!(prompt.contains("cannot find value `x` in this scope"));
+        assert!(prompt.contains("```Rust"));
+        assert!(prompt.contains("let x = 1;"));
+        assert!(prompt.contains("unused import"));
+    }
+
+    #[test]
+    fn a_diagnostic_prompt_without_context_stays_short() {
+        let citation = DiagnosticCitation {
+            path: PathBuf::from("src/lib.rs"),
+            line: 3,
+            column: 1,
+            severity: "warning".to_string(),
+            code: None,
+            message: "unused variable".to_string(),
+        };
+        let prompt = build_diagnostic_prompt(&citation, None);
+        assert!(prompt.contains("src/lib.rs"));
+        assert!(prompt.contains("unused variable"));
+        assert!(!prompt.contains("```"));
+        assert!(!prompt.contains("Code:"));
+    }
+
+    #[test]
+    fn a_long_diagnostic_excerpt_is_clipped() {
+        let clipped = clip_excerpt(&"x".repeat(MAX_EXCERPT_CHARS + 100), MAX_EXCERPT_CHARS);
+        assert!(clipped.chars().count() > MAX_EXCERPT_CHARS);
+        assert!(clipped.contains("truncated") || clipped.contains("截断"));
+        assert_eq!(clip_excerpt("short", MAX_EXCERPT_CHARS), "short");
     }
 }

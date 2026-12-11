@@ -9,7 +9,7 @@ use editor::{
     display_map::{BlockContext, BlockPlacement, BlockProperties, BlockStyle},
     hover_popover::diagnostics_markdown_style,
 };
-use gpui::{AppContext, Entity, Focusable, WeakEntity};
+use gpui::{AppContext, Entity, Focusable, MouseButton, Subscription, WeakEntity};
 use i18n::t;
 use language::{BufferId, Diagnostic, DiagnosticEntryRef, LanguageRegistry};
 use lsp::DiagnosticSeverity;
@@ -18,9 +18,12 @@ use project::project_settings::ProjectSettings;
 use settings::Settings;
 use text::Point;
 use theme_settings::ThemeSettings;
-use ui::{Checkbox, CopyButton, IconButton, IconName, IconSize, ToggleState, Tooltip, prelude::*};
-use util::maybe;
-use wu_actions::{AddDiagnosticsToChat, DiagnosticCitation};
+use ui::{
+    Checkbox, ContextMenu, CopyButton, IconButton, IconName, IconSize, ToggleState, Tooltip,
+    prelude::*,
+};
+use util::{ResultExt as _, maybe};
+use wu_actions::{AddDiagnosticsToChat, DiagnosticCitation, FixDiagnosticWithAgent};
 
 use crate::toolbar_controls::DiagnosticsToolbarEditor;
 use crate::translation::{self, TranslationChunk, TranslationId};
@@ -371,6 +374,7 @@ impl DiagnosticBlock {
         let editor_line_height = (settings.line_height() * settings.buffer_font_size(cx)).round();
         let line_height = editor_line_height;
         let diagnostics_editor = self.diagnostics_editor.clone();
+        let context_menu_editor = editor.clone();
 
         let copy_button_id = format!(
             "copy-diagnostic-{}-{}-{}-{}",
@@ -381,6 +385,13 @@ impl DiagnosticBlock {
         );
         let chat_button_id = format!(
             "chat-diagnostic-{}-{}-{}-{}",
+            self.initial_range.start.row,
+            self.initial_range.start.column,
+            self.initial_range.end.row,
+            self.initial_range.end.column
+        );
+        let fix_button_id = format!(
+            "fix-diagnostic-{}-{}-{}-{}",
             self.initial_range.start.row,
             self.initial_range.start.column,
             self.initial_range.end.row,
@@ -462,7 +473,27 @@ impl DiagnosticBlock {
                 ),
             )
             .when_some(self.citation.clone(), |this, citation| {
+                let fix_citation = citation.clone();
                 this.child(
+                    div()
+                        .flex_none()
+                        .debug_selector(|| "diagnostic-row-fix".into())
+                        .child(
+                            IconButton::new(fix_button_id, IconName::Sparkle)
+                                .icon_size(IconSize::Small)
+                                .tooltip(Tooltip::text(t!("Fix Diagnostic with Agent")))
+                                .aria_label(t!("Fix Diagnostic with Agent"))
+                                .on_click(move |_, window, cx| {
+                                    window.dispatch_action(
+                                        Box::new(FixDiagnosticWithAgent {
+                                            citation: fix_citation.clone(),
+                                        }),
+                                        cx,
+                                    );
+                                }),
+                        ),
+                )
+                .child(
                     div()
                         .flex_none()
                         .debug_selector(|| "diagnostic-row-chat".into())
@@ -487,6 +518,29 @@ impl DiagnosticBlock {
                 CopyButton::new(copy_button_id, self.copy_message.clone())
                     .tooltip_label(t!("Copy Diagnostic")),
             )
+            .when_some(self.citation.clone(), |this, citation| {
+                this.on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                    let focus = window.focused(cx);
+                    let menu_citation = citation.clone();
+                    let context_menu = ContextMenu::build(window, cx, move |menu, _, _| {
+                        let menu = menu.on_blur_subscription(Subscription::new(|| {})).action(
+                            t!("Fix Diagnostic with Agent"),
+                            Box::new(FixDiagnosticWithAgent {
+                                citation: menu_citation,
+                            }),
+                        );
+                        match focus {
+                            Some(focus) => menu.context(focus),
+                            None => menu,
+                        }
+                    });
+                    context_menu_editor
+                        .update(cx, |editor, cx| {
+                            editor.deploy_mouse_context_menu(event.position, context_menu, window, cx)
+                        })
+                        .log_err();
+                })
+            })
             .into_any_element()
     }
 

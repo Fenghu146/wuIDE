@@ -9,6 +9,7 @@
   "Buffer Search": "缓冲区搜索",
   "Copy Diagnostic": "复制诊断",
   "Diagnostics": "诊断",
+  "Fix Diagnostic with Agent": "用智能体修复此诊断",
   "Exclude Warnings": "排除警告",
   "Expand Diagnostics": "展开诊断",
   "Include Warnings": "包含警告",

@@ -21,7 +21,8 @@ pub use commit_message::{
     run_prompt_once,
 };
 pub use editor_bridge::{
-    add_diagnostics_to_chat, add_selection_to_chat, ask_about_selection, fix_diagnostics,
+    add_diagnostics_to_chat, add_selection_to_chat, ask_about_selection, fix_diagnostic_with_agent,
+    fix_diagnostics,
 };
 
 use command_palette_hooks::CommandPaletteFilter;
