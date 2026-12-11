@@ -79,6 +79,7 @@
   "Last {count} lines in {path}": "{path} 的最后 {count} 行",
   "Line Numbers": "行号",
   "Log": "日志",
+  "Low Power Mode is on — macOS caps CPU and GPU clocks, so scrolling and animations across the editor may be slower.": "低电量模式已开启，macOS 会限制 CPU 和 GPU 频率，因此整个编辑器的滚动和动画可能变慢。",
   "Minimap": "缩略图",
   "Minimize": "最小化",
   "Move Line Down": "向下移动行",

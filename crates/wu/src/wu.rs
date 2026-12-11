@@ -480,6 +480,9 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
             show_software_emulation_warning_if_needed(specs, window, cx);
         }
 
+        #[cfg(target_os = "macos")]
+        show_low_power_mode_warning_if_needed(window, cx);
+
         let diagnostic_summary =
             cx.new(|cx| diagnostics::items::DiagnosticIndicator::new(workspace, cx));
         let active_file_name = cx.new(|_| workspace::active_file_name::ActiveFileName::new());
@@ -632,6 +635,72 @@ fn show_software_emulation_warning_if_needed(
         })
         .detach()
     }
+}
+
+#[cfg(target_os = "macos")]
+fn show_low_power_mode_warning_if_needed(window: &mut Window, cx: &mut Context<Workspace>) {
+    static WARNING_SHOWN: AtomicBool = AtomicBool::new(false);
+
+    if WARNING_SHOWN.swap(true, atomic::Ordering::Relaxed) {
+        return;
+    }
+
+    cx.spawn_in(window, async move |workspace, cx| {
+        let low_power_mode_enabled = cx
+            .background_executor()
+            .spawn(async { macos_low_power_mode_enabled() })
+            .await;
+
+        if low_power_mode_enabled {
+            workspace
+                .update_in(cx, |workspace, _, cx| {
+                    struct LowPowerModeWarning;
+
+                    workspace.show_toast(
+                        Toast::new(
+                            NotificationId::unique::<LowPowerModeWarning>(),
+                            t!(
+                                "Low Power Mode is on — macOS caps CPU and GPU clocks, so scrolling and animations across the editor may be slower."
+                            )
+                            .to_string(),
+                        )
+                        .autohide(),
+                        cx,
+                    );
+                })
+                .log_err();
+        }
+    })
+    .detach();
+}
+
+#[cfg(target_os = "macos")]
+fn macos_low_power_mode_enabled() -> bool {
+    let output = match std::process::Command::new("pmset").arg("-g").output() {
+        Ok(output) => output,
+        Err(error) => {
+            log::warn!("failed to run pmset -g: {error}");
+            return false;
+        }
+    };
+
+    if !output.status.success() {
+        log::warn!(
+            "pmset -g failed with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        return false;
+    }
+
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| {
+            let normalized_line = line.to_ascii_lowercase();
+            normalized_line.contains("low power mode") || normalized_line.contains("powermode")
+        })
+        .filter_map(|line| line.split_whitespace().next_back())
+        .any(|value| value == "1")
 }
 
 fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<anyhow::Result<()>> {
