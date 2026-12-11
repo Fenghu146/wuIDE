@@ -524,6 +524,26 @@ async fn drive(
     }
 }
 
+// Decision table for the sandboxed Pi HOME (issue #32); FORK.md keeps the same
+// table. Update both when a path or its verdict changes.
+//
+// | path / variable | verdict | why |
+// | --- | --- | --- |
+// | `HOME` | private | Pi children get `<data-dir>/agents/pi-home`; the subpaths below carry their own verdicts. |
+// | `USERPROFILE` | private | Set to the same `pi-home` on every platform, so Windows tools that resolve from it land in the sandbox. |
+// | `PI_CODING_AGENT_DIR` | private | Set to `pi-home/.pi/agent`, so Pi's config, credentials and sessions stay inside the sandbox. |
+// | `pi-home/.gitconfig` | mirror on start, merge on write | Seeded from the real `~/.gitconfig` by `mirror_git_config`; `MirrorRecord.adopted` keeps an edit made inside the sandbox. |
+// | `pi-home/.pi/agent/{auth.json,models.json,models-store.json,settings.json}` | mirror on start, merge on write | Seeded from the global `~/.pi/agent` by `mirror_pi_config`; the same ledger protects sandbox edits and `resync_pi_from_global` re-seeds on request. |
+// | `GIT_CONFIG_GLOBAL` | pass through | Never set by WuIDE; an explicit value is inherited (identity variables are forwarded by `git_identity_env`), otherwise Git uses the mirrored `pi-home/.gitconfig`. |
+// | `XDG_CONFIG_HOME` | pass through | Not redirected, so tools that use it still read and write the real user config directory. |
+// | `LOCALAPPDATA` / `APPDATA` | pass through | Not redirected; only the `USERPROFILE`-derived WinGet root below moves into the sandbox. |
+// | WinGet portable root (`%USERPROFILE%\AppData\Local\Microsoft\WinGet`) | private but visible | Isolated with `pi-home`; `APPEND_SYSTEM.md` tells Pi to pass `--location` outside it or report where a tool landed. The data settings preserve it but do not list a path. |
+// | build-cache roots (`.cargo/{git,registry,target}`, `.rustup/{downloads,toolchains}`, `.npm`, `.cache`, `go/pkg/mod`) | private but visible | Rebuildable and isolated; Settings → Agent Chat → Agent Data (added in #23) shows their size and clears only the `CACHE_DIRECTORIES` allowlist in `sandbox_cache.rs`. |
+//
+// "private but visible" means the user can find and clean the path from inside
+// the IDE: the #23 data section measures and clears caches, and states that Pi
+// data, `.gitconfig` and WinGet installs are preserved.
+
 /// Build an isolated `$HOME` for the bundled Pi agent and seed it with the
 /// user's existing model/credential files (but not their globally installed
 /// extensions, which would need `npm` at runtime).

@@ -29,6 +29,23 @@
 - Windows 上 `USERPROFILE` 同样被重定向到 `pi-home`（`APPDATA` / `LOCALAPPDATA` 未改）。`winget install` 的便携包按 `%USERPROFILE%\AppData\Local\Microsoft\WinGet` 解析，因此会装进 `pi-home\AppData\Local\Microsoft\WinGet\{Packages,Links}`，这份副本不在用户 PATH 上，和用户真实的 WinGet 目录互不可见。内置 Pi 的会话提示（`APPEND_SYSTEM.md`）会告知这一点，并要求它在装用户要长期使用的工具时显式给 `--location`（指向沙盒外）或说明落点；不会再把「winget 报成功」当成全局可用。需要真正的全局安装时，请在普通终端里运行 winget。
 - 以沙盒 `HOME` 运行的构建会把可重建的下载留在 `pi-home`：`.rustup/toolchains`、`.cargo/registry`、`.npm` 等目录很容易累积数 GB。设置 → 智能体对话 → 智能体数据提供「查看占用」按钮显示这些缓存的大小，「清理缓存」按钮只删除白名单里的 cargo、rustup、npm 与 Go 缓存目录；`.pi/agent` 下的 Pi 会话与凭据、`.gitconfig` 和 WinGet 安装内容都不会被碰到，不点按钮不会删除任何内容。清理入口读的是 `paths::agents_data_dir()`，因此 `WU_AGENT_DATA_DIR` 指向自定义目录时也能看到并清理对应缓存（`crates/agent_harness/src/sandbox_cache.rs`）。
 
+### 3.1 沙盒 HOME 路径判定表（唯一权威，与 `crates/agent_harness/src/acp.rs` 中的表保持一致）
+
+| 路径 / 变量 | 判定 | 依据 |
+| --- | --- | --- |
+| `HOME` | private（私有） | Pi 子进程拿到 `<data-dir>/agents/pi-home`；下面的子路径各有自己的判定。 |
+| `USERPROFILE` | private（私有） | 所有平台都指向同一个 `pi-home`；Windows 上以此推导安装路径的工具因此落在沙盒里。 |
+| `PI_CODING_AGENT_DIR` | private（私有） | 指向 `pi-home/.pi/agent`，Pi 的配置、凭据与会话留在沙盒内。 |
+| `pi-home/.gitconfig` | mirror on start, merge on write（启动时镜像、写入时合并） | `mirror_git_config` 从真实 `~/.gitconfig` 播种；`MirrorRecord.adopted` 保住在沙盒里做的修改，真实配置的变化只在副本未被改动时才跟随。 |
+| `pi-home/.pi/agent/{auth.json,models.json,models-store.json,settings.json}` | mirror on start, merge on write（启动时镜像、写入时合并） | `mirror_pi_config` 从全局 `~/.pi/agent` 播种（`settings.json` 去掉 `packages` / `enabledModels`）；同一账本保护沙盒内的修改，`resync_pi_from_global` 可手动强制重新播种。 |
+| `GIT_CONFIG_GLOBAL` | pass through（直通） | WuIDE 不设置它：显式设置的值原样继承（提交身份另由 `git_identity_env` 转发或从真实配置推导）；未设置时 Git 用沙盒里镜像的 `pi-home/.gitconfig`。 |
+| `XDG_CONFIG_HOME` | pass through（直通） | 不重定向，使用它的工具仍然读写用户真实的配置目录。 |
+| `LOCALAPPDATA` / `APPDATA` | pass through（直通） | 不重定向；只有下面由 `USERPROFILE` 推导的 WinGet 根目录进了沙盒。 |
+| WinGet 便携包根目录（`%USERPROFILE%\AppData\Local\Microsoft\WinGet`） | private but visible（私有但可见） | 随 `pi-home` 隔离；`APPEND_SYSTEM.md` 要求 Pi 用沙盒外的显式 `--location`，否则要说明实际落点。设置页声明这些安装内容会被保留，但不展示路径。 |
+| 构建缓存根目录（`.cargo/{git,registry,target}`、`.rustup/{downloads,toolchains}`、`.npm`、`.cache`、`go/pkg/mod`） | private but visible（私有但可见） | 可重建，随沙盒隔离；#23 加入的「设置 → 智能体对话 → 智能体数据」显示占用，并按 `sandbox_cache.rs` 的 `CACHE_DIRECTORIES` 白名单清理。 |
+
+「私有但可见」指用户能在 IDE 里找到并清理这些路径：#23 加入的「设置 → 智能体对话 → 智能体数据」提供「查看占用」和「清理缓存」，只处理上表最后一行的白名单缓存，并说明 `.pi/agent`、`.gitconfig` 与 WinGet 安装内容不会被删除；WinGet 的落点靠内置 Pi 的会话提示（见上文）告知用户，设置页不展示该路径。
+
 ## 4. 图标
 
 - Windows / macOS / Linux 的图标全部换成分叉作者提供的插画：
