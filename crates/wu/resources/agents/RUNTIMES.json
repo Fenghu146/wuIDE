@@ -1,0 +1,115 @@
+{
+  "schemaVersion": 1,
+  "description": "Machine-readable source of truth for bundled agent runtimes. VERSIONS.md is the human-readable companion. Every digest is SHA-256 unless a field says otherwise.",
+  "aliases": {
+    "x86_64-unknown-linux-musl": "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-musl": "aarch64-unknown-linux-gnu"
+  },
+  "node": {
+    "version": "24.22.1",
+    "source": "https://nodejs.org/dist/v24.22.1/SHASUMS256.txt",
+    "targets": {
+      "x86_64-pc-windows-msvc": {
+        "url": "https://nodejs.org/dist/v24.22.1/win-x64/node.exe",
+        "sha256": "d702daa815eabbff763c7d3808e235cf031cf2ca70211b56847bc72f51e240e5",
+        "format": "binary",
+        "installPath": "node.exe"
+      },
+      "aarch64-pc-windows-msvc": {
+        "url": "https://nodejs.org/dist/v24.22.1/win-arm64/node.exe",
+        "sha256": "8bea91dc437fe01e7d92ef0efc6c9eaf654369aaba9b2d3e9841552ea7b95a00",
+        "format": "binary",
+        "installPath": "node.exe"
+      },
+      "x86_64-apple-darwin": {
+        "url": "https://nodejs.org/dist/v24.22.1/node-v24.22.1-darwin-x64.tar.gz",
+        "archiveSha256": "d132557e7ee2b85af08b0c8c34338e65c6430f2238d01f727728ef42dc83b035",
+        "format": "tar-gz",
+        "innerPath": "node-v24.22.1-darwin-x64/bin/node",
+        "sha256": "cc6f41f72e3eb4460154952e56a35afdd96b6995cea51cd25e637355a2955a51",
+        "installPath": "node"
+      },
+      "aarch64-apple-darwin": {
+        "url": "https://nodejs.org/dist/v24.22.1/node-v24.22.1-darwin-arm64.tar.gz",
+        "archiveSha256": "89c682593d76cd44233fa53b1563264e7de9cbb189cad169135c5b4fadfbc0a7",
+        "format": "tar-gz",
+        "innerPath": "node-v24.22.1-darwin-arm64/bin/node",
+        "sha256": "6f32069480ec14d52b6d7b1f3c7124cfbbc46203abf5ddf5c65b127435f3f329",
+        "installPath": "node"
+      },
+      "x86_64-unknown-linux-gnu": {
+        "url": "https://nodejs.org/dist/v24.22.1/node-v24.22.1-linux-x64.tar.gz",
+        "archiveSha256": "eb6728e77c576a35162c122c45ccadf224d89ff00abc8dae46cc2897c6002d7c",
+        "format": "tar-gz",
+        "innerPath": "node-v24.22.1-linux-x64/bin/node",
+        "sha256": "e32e2d16081cf644f88392934288086e7662529d0d43277c34f7aad2207cfafb",
+        "installPath": "node"
+      },
+      "aarch64-unknown-linux-gnu": {
+        "url": "https://nodejs.org/dist/v24.22.1/node-v24.22.1-linux-arm64.tar.gz",
+        "archiveSha256": "33c37be234ba8bee041961047b19160f4d7d0f164e8e246f78bdd10feff148b3",
+        "format": "tar-gz",
+        "innerPath": "node-v24.22.1-linux-arm64/bin/node",
+        "sha256": "c8c5721679d8d1a09e9987e345d5f9a64899bb85f7a384783ba8a93e6e62348a",
+        "installPath": "node"
+      }
+    }
+  },
+  "dshAcp": {
+    "version": "0.5.0",
+    "source": "https://registry.npmjs.org/@brokkai/dsh-acp/-/dsh-acp-0.5.0.tgz",
+    "url": "https://registry.npmjs.org/@brokkai/dsh-acp/-/dsh-acp-0.5.0.tgz",
+    "archiveSha256": "553f0607cfa2331ec538166706c245881a48181fc821f46eb22382d3e0d164ae",
+    "format": "tar-gz",
+    "targets": {
+      "x86_64-pc-windows-msvc": {
+        "innerPath": "package/native/x86_64-pc-windows-msvc/dsh-acp.exe",
+        "sha256": "29054a030c17994749c1690d72a6feb74110bdc2bbc3e3e73925a8308ef4b555",
+        "installPath": "dsh-acp.exe"
+      },
+      "aarch64-pc-windows-msvc": {
+        "innerPath": "package/native/aarch64-pc-windows-msvc/dsh-acp.exe",
+        "sha256": "3ab1c213c09e0b7ecaf7d7d9eb9d56d6c9328106d528741a47c917bf74f5585c",
+        "installPath": "dsh-acp-windows-aarch64.exe"
+      },
+      "x86_64-apple-darwin": {
+        "innerPath": "package/native/x86_64-apple-darwin/dsh-acp",
+        "sha256": "3b50f4b0b2ecf4829dab5696d9ecdb2e04a0e18e793a1d3d1efba401eca485ee",
+        "installPath": "dsh-acp-darwin-x86_64"
+      },
+      "aarch64-apple-darwin": {
+        "innerPath": "package/native/aarch64-apple-darwin/dsh-acp",
+        "sha256": "d8a93595711e9b7dbe7b1da7b611ca6db52e8787deb9d3c2cb96f385edef11e8",
+        "installPath": "dsh-acp-darwin-aarch64"
+      },
+      "x86_64-unknown-linux-gnu": {
+        "innerPath": "package/native/x86_64-unknown-linux-gnu/dsh-acp",
+        "sha256": "4a26033ac3fad377902594fe31f1ce7659ead1435456004fede396c15eaa0521",
+        "installPath": "dsh-acp-linux-x86_64"
+      },
+      "aarch64-unknown-linux-gnu": {
+        "innerPath": "package/native/aarch64-unknown-linux-gnu/dsh-acp",
+        "sha256": "850bf90def1216f356d3268659e2c38e8f750b951efc3b3947caf16275e058bb",
+        "installPath": "dsh-acp-linux-aarch64"
+      }
+    }
+  },
+  "nodeModules": {
+    "version": "pi-acp 0.0.34, @earendil-works/pi-coding-agent 1.5.1",
+    "installMethod": "npm ci",
+    "lockfile": "package-lock.json",
+    "lockfileSha256": "fa1dc426225268c8a5d6f6b81616dc8d2fa5ba31c7e62e5665030306ace89af8",
+    "installPath": "node_modules",
+    "topLevelPackages": [
+      {
+        "path": "pi-acp",
+        "version": "0.0.34"
+      },
+      {
+        "path": "@earendil-works/pi-coding-agent",
+        "version": "1.5.1"
+      }
+    ],
+    "verification": "npm ci checks every tarball against the sha512 integrity entries in package-lock.json; the offline verifier checks the lockfile digest and the installed top-level versions."
+  }
+}

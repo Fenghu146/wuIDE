@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+
+# Checks the installed agents tree against RUNTIMES.json without using the
+# network. Intended for CI and for a quick check after a manual runtime refresh.
+
+set -euo pipefail
+
+script_directory="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec node "${script_directory}/agent-runtimes.js" verify "$@"

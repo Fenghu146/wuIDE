@@ -347,6 +347,13 @@ if ($env:WU_REMOTE_SERVER_ONLY) {
 }
 
 Push-Location $workspace
+# The committed runtime tree is the default until issue #12 removes it. With
+# WU_FETCH_RUNTIMES=1 every runtime comes from RUNTIMES.json instead, and is
+# verified before the long build starts.
+if ($env:WU_FETCH_RUNTIMES -eq "1") {
+    & node "$PSScriptRoot\agent-runtimes.js" fetch --target $target
+    & node "$PSScriptRoot\agent-runtimes.js" verify --target $target
+}
 PrepareForBundle
 GenerateLicenses
 AssembleLicenseFiles

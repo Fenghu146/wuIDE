@@ -113,8 +113,15 @@ if [[ -n "${WU_REMOTE_SERVER_ONLY:-}" ]]; then
     exit 0
 fi
 
-# Fetch Pi's Node runtime before the long build, so a network failure is quick.
-script/fetch-node "${target_triple}"
+# The committed runtime tree is the default until issue #12 removes it. With
+# WU_FETCH_RUNTIMES=1 every runtime comes from RUNTIMES.json instead, and is
+# verified before the long build starts.
+if [[ "${WU_FETCH_RUNTIMES:-}" == "1" ]]; then
+    script/fetch-agent-runtimes --target "${target_triple}"
+    script/verify-agent-runtimes --target "${target_triple}"
+else
+    script/fetch-node "${target_triple}"
+fi
 
 # Generate the licenses first, so they can be baked into the binaries. Fetch the
 # crates as their own step, so the fetch cargo-about would do silently is a step
