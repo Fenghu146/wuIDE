@@ -45,10 +45,10 @@ These releases have no Apple Developer certificate, so macOS Gatekeeper blocks t
 
 1. **Download.** Get the disk image for your Mac from the [releases page](https://github.com/Fenghu146/wuIDE/releases/latest), open it, and drag WuIDE into `/Applications`.
 
-2. **Clear the quarantine attribute or use Open Anyway.** Run this command in Terminal, then open WuIDE normally:
+2. **Clear the quarantine attribute or use Open Anyway.** Finder shows the app as "WuIDE", but the bundle file is `IDE.app` (kept so updates find the same path). Run this command in Terminal, then open it normally:
 
    ```sh
-   xattr -dr com.apple.quarantine /Applications/WuIDE.app
+   xattr -dr com.apple.quarantine /Applications/IDE.app
    ```
 
    Without Terminal: open WuIDE once (you will see a "can't be opened" or "Apple could not verify" message), then go to **System Settings → Privacy & Security → Open Anyway** and confirm.

@@ -421,7 +421,9 @@ fn render_install_cli_section(tab_index: &mut isize) -> impl IntoElement {
 }
 
 #[cfg(target_os = "macos")]
-const CLEAR_QUARANTINE_COMMAND: &str = "xattr -dr com.apple.quarantine /Applications/WuIDE.app";
+// Finder shows "WuIDE", but the bundle keeps its `IDE.app` filename so updates
+// and existing installs find the same path (see script/bundle-mac).
+const CLEAR_QUARANTINE_COMMAND: &str = "xattr -dr com.apple.quarantine /Applications/IDE.app";
 
 #[cfg(target_os = "macos")]
 fn notice_text(english: &'static str, chinese: &'static str) -> SharedString {
