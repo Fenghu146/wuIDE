@@ -31,6 +31,10 @@
     "description": "用 code_runner.debug_map 中的命令构建带调试符号的二进制，然后启动调试会话。",
     "name": "调试当前文件"
   },
+  "wu::FixDiagnosticWithAgent": {
+    "description": "把 Problems 面板中的一条诊断及其源码上下文发给智能体对话，请它修复。",
+    "name": "用智能体修复此诊断"
+  },
   "wu::DebugElements": {
     "description": "打开元素检查器以调试界面。",
     "name": "调试元素"

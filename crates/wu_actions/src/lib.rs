@@ -124,6 +124,15 @@ pub struct AddDiagnosticsToChat {
     pub announce: bool,
 }
 
+/// Asks the configured agent to fix one diagnostic from the Problems panel,
+/// with the diagnostic and its source context included in the prompt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Action)]
+#[action(namespace = wu)]
+#[serde(deny_unknown_fields)]
+pub struct FixDiagnosticWithAgent {
+    pub citation: DiagnosticCitation,
+}
+
 #[derive(PartialEq, Clone, Copy, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ExtensionCategoryFilter {

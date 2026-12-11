@@ -102,8 +102,9 @@ use workspace::{CloseProject, CloseWindow, RestoreBanner, with_active_or_new_wor
 use workspace::{Pane, notifications::DetachAndPromptErr};
 use wu_actions::{
     About, AddDiagnosticsToChat, AddSelectionToChat, AskAgentAboutSelection, CompileCurrentFile,
-    DebugCurrentFile, FixDiagnosticsWithAgent, OpenBrowser, OpenDocs, OpenProjectTasks,
-    OpenServerSettings, OpenSettingsFile, OpenWuUrl, Quit, RunCurrentFile, StopCurrentFile,
+    DebugCurrentFile, FixDiagnosticWithAgent, FixDiagnosticsWithAgent, OpenBrowser, OpenDocs,
+    OpenProjectTasks, OpenServerSettings, OpenSettingsFile, OpenWuUrl, Quit, RunCurrentFile,
+    StopCurrentFile,
 };
 
 /// Where the fork keeps its documentation: the repository's `docs` directory.
@@ -769,6 +770,19 @@ fn register_actions(
                     workspace,
                     action.citations.clone(),
                     action.announce,
+                    window,
+                    cx,
+                );
+            },
+        )
+        .register_action(
+            |workspace: &mut Workspace,
+             action: &FixDiagnosticWithAgent,
+             window: &mut Window,
+             cx: &mut Context<Workspace>| {
+                agent_chat::fix_diagnostic_with_agent(
+                    workspace,
+                    action.citation.clone(),
                     window,
                     cx,
                 );
