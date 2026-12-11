@@ -180,11 +180,19 @@ impl ChatView {
 
     pub(super) fn command_items(&self, cx: &App) -> Vec<CommandItem> {
         let (kind, cwd) = self.session_kind_and_cwd(cx);
-        let catalog = self.store.read(cx).commands(kind, &cwd);
-        command_items(
-            catalog.map_or(&[], |catalog| catalog.commands.as_slice()),
-            &extension_slash_commands(cx),
-        )
+        let agent_commands = {
+            let store = self.store.read(cx);
+            let mut commands = self.session.read(cx).available_commands().to_vec();
+            if let Some(catalog) = store.commands(kind, &cwd) {
+                for command in &catalog.commands {
+                    if !commands.iter().any(|known| known.name == command.name) {
+                        commands.push(command.clone());
+                    }
+                }
+            }
+            commands
+        };
+        command_items(&agent_commands, &extension_slash_commands(cx))
     }
 
     fn rows(&self, cx: &App) -> Vec<Row> {
@@ -549,7 +557,10 @@ impl ChatView {
                 cx.notify();
                 return;
             }
-            Row::Command(item) => format!("/{}", item.name),
+            Row::Command(item) => match &item.input_hint {
+                Some(hint) => format!("/{} <{hint}>", item.name),
+                None => format!("/{}", item.name),
+            },
             Row::Skill(skill) => {
                 if let Some(path) = &skill.path {
                     let skill_ref = SkillRef {

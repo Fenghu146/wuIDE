@@ -175,6 +175,7 @@ pub(crate) enum CommandTarget {
 pub(crate) struct CommandItem {
     pub name: String,
     pub detail: String,
+    pub input_hint: Option<String>,
     pub target: CommandTarget,
     pub is_skill: bool,
 }
@@ -192,6 +193,7 @@ pub(crate) fn command_items(
                 (true, Some(hint)) => format!("<{hint}>"),
                 (false, Some(hint)) => format!("{} · <{hint}>", command.description),
             },
+            input_hint: command.input_hint.clone(),
             target: CommandTarget::Agent,
             is_skill: command.is_skill,
         })
@@ -205,6 +207,7 @@ pub(crate) fn command_items(
         items.push(CommandItem {
             name: command.name.to_string(),
             detail: command.description.clone(),
+            input_hint: None,
             target: CommandTarget::Extension {
                 extension_id: command.extension_id.clone(),
             },
@@ -219,6 +222,7 @@ pub(crate) fn command_items(
         items.push(CommandItem {
             name,
             detail: command.description().to_string(),
+            input_hint: None,
             target: CommandTarget::App(command),
             is_skill: false,
         });
@@ -544,6 +548,37 @@ and explain");
             command_items(&[command], &[])[0].detail,
             "Review a pull request · <[pr number]>"
         );
+    }
+
+    #[test]
+    fn advertised_commands_reach_the_completion_source() {
+        let items = command_items(
+            &[
+                SlashCommand {
+                    name: "compact".into(),
+                    description: "Compact the conversation".into(),
+                    input_hint: Some("optional custom instructions".into()),
+                    is_skill: false,
+                },
+                agent("help"),
+            ],
+            &[],
+        );
+        assert_eq!(items[0].name, "compact");
+        assert_eq!(
+            items[0].detail,
+            "Compact the conversation · <optional custom instructions>"
+        );
+        assert_eq!(
+            items[0].input_hint.as_deref(),
+            Some("optional custom instructions")
+        );
+        let names: Vec<&str> = items.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(&names[..3], ["compact", "help", "model"]);
+        assert!(names.contains(&"new"));
+        let filtered = filter_commands("comp", items);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].name, "compact");
     }
 
     #[test]

@@ -3944,8 +3944,9 @@ mod tests {
     use super::*;
     use crate::{
         AcceptCommand, AgentKind, DismissCommands, SelectNextCommand, SelectPreviousCommand,
-        session::tests::{new_store, run_until},
+        session::tests::{feed_events, new_store, run_until},
     };
+    use agent_harness::{AgentEvent, SlashCommand};
     use gpui::{KeyBinding, TestAppContext, VisualTestContext};
     use project::FakeFs;
 
@@ -5454,7 +5455,7 @@ mod tests {
         // The wu app commands sit after the agent's, so `repo-map` joins this list.
         assert_eq!(matches(&view, cx), ["review", "resume", "repo-map"]);
         cx.simulate_keystrokes("down down down enter");
-        assert_eq!(composer_text(&view, cx), "/review ");
+        assert_eq!(composer_text(&view, cx), "/review <[pr number]> ");
         let shown = view.update(cx, |view, cx| {
             view.composer.update(cx, |editor, cx| editor.display_text(cx))
         });
@@ -5493,5 +5494,58 @@ mod tests {
                 Some(Entry::User { text, .. }) if text.as_ref() == "/nothing-like-this"
             ))
         });
+    }
+
+    #[gpui::test]
+    async fn slash_menu_shows_advertised_agent_commands(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            workspace::AppState::test(cx);
+            editor::init(cx);
+        });
+        bind_composer_keys(cx);
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        store.update(cx, |store, _| store.skip_plan_usage());
+        let project = project::Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Pi, directory.path().to_path_buf(), cx)
+        });
+        feed_events(
+            &session,
+            vec![AgentEvent::AvailableCommands {
+                commands: vec![SlashCommand {
+                    name: "compact".into(),
+                    description: "Compact the conversation".into(),
+                    input_hint: Some("optional custom instructions".into()),
+                    is_skill: false,
+                }],
+            }],
+            cx,
+        );
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ChatView::new(
+                session.clone(),
+                store.clone(),
+                project,
+                WeakEntity::new_invalid(),
+                window,
+                cx,
+            )
+        });
+        view.update_in(cx, |view, window, cx| {
+            window.focus(&view.composer.focus_handle(cx), cx)
+        });
+
+        cx.simulate_input("/");
+        let names = matches(&view, cx);
+        assert!(names.contains(&"compact".to_string()));
+        assert!(names.contains(&"model".to_string()));
+        cx.simulate_input("comp");
+        assert_eq!(matches(&view, cx), ["compact"]);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            composer_text(&view, cx),
+            "/compact <optional custom instructions> "
+        );
     }
 }

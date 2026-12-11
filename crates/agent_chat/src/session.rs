@@ -1017,6 +1017,7 @@ pub struct AgentSession {
     working_since: Option<Instant>,
     run_failed: bool,
     harness: Arc<dyn Harness>,
+    available_commands: Vec<SlashCommand>,
     restart_on_next_send: bool,
     native_fork_prompt: Option<Prompt>,
     native_fork_failed: bool,
@@ -1082,6 +1083,7 @@ impl AgentSession {
             working_since: None,
             run_failed: false,
             harness,
+            available_commands: Vec::new(),
             restart_on_next_send: false,
             native_fork_prompt: None,
             native_fork_failed: false,
@@ -1125,6 +1127,11 @@ impl AgentSession {
 
     pub fn kind(&self) -> AgentKind {
         self.metadata.kind
+    }
+
+    /// Slash commands the running agent advertised for this session.
+    pub fn available_commands(&self) -> &[SlashCommand] {
+        &self.available_commands
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -2181,8 +2188,10 @@ impl AgentSession {
                     self.save_metadata(cx);
                 }
             }
+            AgentEvent::AvailableCommands { commands } => {
+                self.available_commands = commands;
+            }
             AgentEvent::Usage { .. }
-            | AgentEvent::AvailableCommands { .. }
             | AgentEvent::InputRequested { .. }
             | AgentEvent::InputResolved { .. }
             | AgentEvent::UserMessage { .. } => {}
