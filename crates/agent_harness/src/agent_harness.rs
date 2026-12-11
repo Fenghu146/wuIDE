@@ -186,6 +186,7 @@ mod model_context;
 pub mod opencode;
 pub mod process;
 mod proto;
+pub mod sandbox_cache;
 pub mod update;
 pub mod usage;
 pub mod view;

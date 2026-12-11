@@ -9,7 +9,8 @@ use workspace::{Toast, notifications::NotificationId};
 
 use crate::{
     ActionLink, DynamicItem, PROJECT, SettingField, SettingItem, SettingsFieldMetadata,
-    SettingsPage, SettingsPageItem, SubPageLink, USER, active_language, all_language_names,
+    SettingsPage, SettingsPageItem, SettingsWindow, SubPageLink, USER, active_language,
+    all_language_names,
 };
 
 const DEFAULT_STRING: String = String::new();
@@ -18,6 +19,29 @@ const DEFAULT_STRING: String = String::new();
 const DEFAULT_EMPTY_STRING: Option<&String> = Some(&DEFAULT_STRING);
 
 struct PiConfigResynced;
+struct AgentCacheUsageShown;
+struct AgentCachesCleared;
+
+fn show_agent_data_toast<Notification: 'static>(
+    settings_window: &SettingsWindow,
+    cx: &mut App,
+    toast_text: String,
+) {
+    let Some(original_window) = settings_window.original_window else {
+        return;
+    };
+    if let Err(error) = original_window.update(cx, |multi_workspace, _window, cx| {
+        let workspace = multi_workspace.workspace();
+        workspace.update(cx, |workspace, cx| {
+            workspace.show_toast(
+                Toast::new(NotificationId::unique::<Notification>(), toast_text).autohide(),
+                cx,
+            );
+        });
+    }) {
+        log::warn!("failed to show the agent data result: {error}");
+    }
+}
 
 macro_rules! concat_sections {
     (@vec, $($arr:expr),+ $(,)?) => {{
@@ -8440,6 +8464,74 @@ fn agent_chat_page() -> SettingsPage {
         ]
     }
 
+    fn agent_data_section() -> [SettingsPageItem; 3] {
+        [
+            SettingsPageItem::SectionHeader(n!("Agent Data")),
+            SettingsPageItem::ActionLink(ActionLink {
+                title: n!("Agent build cache usage"),
+                description: Some(n!(
+                    "Show the disk space taken by rebuildable build caches in the sandboxed agent home (`pi-home`). Pi sessions, credentials, `.gitconfig` and WinGet installs are not counted."
+                )),
+                button_text: n!("Show size"),
+                on_click: Arc::new(|settings_window, _window, cx| {
+                    let toast_text = match agent_harness::sandbox_cache::agent_cache_usage() {
+                        Ok(usage) => t!(
+                            "Agent build caches use {size} in {count} folders under pi-home.",
+                            size = agent_harness::sandbox_cache::format_cache_size(usage.bytes),
+                            count = usage.directory_count
+                        )
+                        .to_string(),
+                        Err(error) => {
+                            log::warn!("failed to measure agent build caches: {error}");
+                            t!("Could not measure agent build caches; see the log for details")
+                                .to_string()
+                        }
+                    };
+                    show_agent_data_toast::<AgentCacheUsageShown>(
+                        settings_window,
+                        cx,
+                        toast_text,
+                    );
+                }),
+                files: USER,
+            }),
+            SettingsPageItem::ActionLink(ActionLink {
+                title: n!("Clear agent build caches"),
+                description: Some(n!(
+                    "Delete only the rebuildable cargo, rustup, npm and Go caches in the sandboxed agent home. Pi sessions, credentials, `.gitconfig` and WinGet installs are preserved. Nothing is deleted until you press Clear caches."
+                )),
+                button_text: n!("Clear caches"),
+                on_click: Arc::new(|settings_window, _window, cx| {
+                    let toast_text = match agent_harness::sandbox_cache::clear_agent_caches() {
+                        Ok(result) if result.directory_count == 0 => t!(
+                            "No agent build caches to clear; nothing was deleted."
+                        )
+                        .to_string(),
+                        Ok(result) => t!(
+                            "Freed {size} of agent build caches from {count} folders; Pi sessions, credentials and .gitconfig were kept.",
+                            size = agent_harness::sandbox_cache::format_cache_size(
+                                result.freed_bytes
+                            ),
+                            count = result.directory_count
+                        )
+                        .to_string(),
+                        Err(error) => {
+                            log::warn!("failed to clear agent build caches: {error}");
+                            t!("Could not clear agent build caches; see the log for details")
+                                .to_string()
+                        }
+                    };
+                    show_agent_data_toast::<AgentCachesCleared>(
+                        settings_window,
+                        cx,
+                        toast_text,
+                    );
+                }),
+                files: USER,
+            }),
+        ]
+    }
+
     fn context_section() -> [SettingsPageItem; 3] {
         [
             SettingsPageItem::SectionHeader(n!("Context")),
@@ -8731,6 +8823,7 @@ fn agent_chat_page() -> SettingsPage {
             chat_section(),
             new_chats_section(),
             agents_section(),
+            agent_data_section(),
             context_section(),
             session_snapshots_section(),
             commit_message_section(),
