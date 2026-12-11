@@ -863,7 +863,7 @@ function repoMapFreshnessLine(doc, now) {
   if (age >= REPO_MAP_STALE_AFTER_SECONDS) {
     return (
       `Map written ${formatAge(age)} ago; the line numbers may be out of date, so ask the user to ` +
-      "refresh the Repository Map panel if they look wrong."
+      "refresh the Repository Map panel before relying on them."
     );
   }
   return `Map written ${formatAge(age)} ago.`;
@@ -1199,4 +1199,5 @@ module.exports = {
   omittedPathLimit,
   coverageNotes,
   repoMapFreshnessLine,
+  snapshotPath,
 };
