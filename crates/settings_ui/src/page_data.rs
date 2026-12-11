@@ -17,6 +17,8 @@ const DEFAULT_STRING: String = String::new();
 /// to avoid the "NO DEFAULT" case.
 const DEFAULT_EMPTY_STRING: Option<&String> = Some(&DEFAULT_STRING);
 
+struct PiConfigResynced;
+
 macro_rules! concat_sections {
     (@vec, $($arr:expr),+ $(,)?) => {{
         let total_len = 0_usize $(+ $arr.len())+;
@@ -8195,7 +8197,7 @@ fn agent_chat_page() -> SettingsPage {
         ]
     }
 
-    fn agents_section() -> [SettingsPageItem; 7] {
+    fn agents_section() -> [SettingsPageItem; 8] {
         [
             SettingsPageItem::SectionHeader(n!("Agents")),
             SettingsPageItem::SettingItem(SettingItem {
@@ -8365,6 +8367,47 @@ fn agent_chat_page() -> SettingsPage {
                     },
                 }),
                 metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::ActionLink(ActionLink {
+                title: n!("Re-sync Pi from global config"),
+                description: Some(n!(
+                    "Copy credentials, models and settings from ~/.pi/agent into WuIDE's private Pi home again. Use after switching profiles in cc-switch; edits made inside WuIDE are replaced."
+                )),
+                button_text: n!("Re-sync now"),
+                on_click: Arc::new(|settings_window, _window, cx| {
+                    let toast_text = match agent_harness::acp::resync_pi_from_global() {
+                        Ok(count) => t!("Re-synced {count} Pi configuration files", count = count)
+                            .to_string(),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => t!(
+                            "No global Pi configuration found at ~/.pi/agent; sign in with Pi or use cc-switch first"
+                        )
+                        .to_string(),
+                        Err(error) => {
+                            log::warn!("failed to re-sync Pi configuration: {error}");
+                            t!("Could not re-sync Pi configuration; see the log for details")
+                                .to_string()
+                        }
+                    };
+                    let Some(original_window) = settings_window.original_window else {
+                        return;
+                    };
+                    if let Err(error) = original_window.update(cx, |multi_workspace, _window, cx| {
+                        let workspace = multi_workspace.workspace();
+                        workspace.update(cx, |workspace, cx| {
+                            workspace.show_toast(
+                                Toast::new(
+                                    NotificationId::unique::<PiConfigResynced>(),
+                                    toast_text,
+                                )
+                                .autohide(),
+                                cx,
+                            );
+                        });
+                    }) {
+                        log::warn!("failed to show the Pi re-sync result: {error}");
+                    }
+                }),
                 files: USER,
             }),
         ]

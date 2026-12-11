@@ -23,7 +23,7 @@
   - Linux：`$XDG_DATA_HOME/wu/agents/<agent>`（回退 `~/.local/share/wu/agents`）
   - 可用环境变量 `WU_AGENT_DATA_DIR` 覆盖。
 - DeepSeek 通过 `--data-dir` 指向该目录。
-- Pi 额外准备私有 `$HOME`（`pi-home/.pi/...`），并在每次启动时从用户已有的 `~/.pi/agent` 镜像 `auth.json` / `models.json` / `models-store.json` 与去掉 `packages`、`enabledModels` 的 `settings.json`——保留模型与凭据，不装载需要 `npm` 的全局扩展。cc-switch 切换配置后写的就是 `~/.pi/agent`，所以下一次对话就会用上新供应商/模型，不需要清空隔离目录。
+- Pi 额外准备私有 `$HOME`（`pi-home/.pi/...`），首次启动时从用户已有的 `~/.pi/agent` 导入 `auth.json` / `models.json` / `models-store.json` 与去掉 `packages`、`enabledModels` 的 `settings.json`——保留模型与凭据，不装载需要 `npm` 的全局扩展。之后这四个副本以沙盒内为准：每个副本旁边的 `*.wu-mirror` 账本记下真实文件与副本摘要，只有副本仍是上次镜像写入的内容时才跟随全局变化；在 WuIDE 会话里改过的模型/设置不会再被下一次启动的全局默认值覆盖。cc-switch 用户主动改了全局配置时，在「设置 → 智能体」点「从全局配置重新同步 Pi」（`Re-sync Pi from global config`）强制重新导入；删掉对应副本也能达到同样效果（被跳过的镜像会在日志里留一条说明）。
 - 真实的 `~/.gitconfig` 会在 Pi 私有 `$HOME` 里留一份副本（`HOME` 已被隔离，git 看不到外面的那份）。副本带账本（`~/.gitconfig.wu-mirror` 记下真实文件摘要、副本摘要，以及副本是否被标记为沙盒自有）：只有副本仍是上次镜像写入的内容时才会刷新。Pi 在会话里执行 `git config --global` 改过的副本不会被下次启动覆盖，真实 `~/.gitconfig` 的变化仍会在副本未被改动时同步进来；想让它重新跟随真实配置，删掉 `pi-home/.gitconfig` 即可（被跳过的镜像会在日志里留一条说明）。升级前就存在、还没有账本的旧副本按修改时间判断：比真实配置新说明是沙盒里改过的，保留并记为沙盒自有（此后即使真实配置变化也不再覆盖）；更旧或时间相同说明只是镜像过时了，刷新。账本损坏或不可读时按同样规则保守保留，并在日志里说明。
 - 私有 `$HOME` 也会把从 `$HOME` 推导安装位置的工具带进沙盒：`go install` 的默认 `GOPATH` 变成 `pi-home/go`、二进制落在 `pi-home/go/bin`，不是系统 GOPATH；其他以 `$HOME` 为基址的编译工具同理。IDE 启动的 gopls 走系统环境，且安装时显式设置 `GOBIN`（`crates/languages/src/go.rs`），与这个沙盒路径互不影响。智能体如果要给用户装可长期使用的工具，应显式指定目标目录（如 `GOBIN`）或在结果里说明装到了沙盒里，避免用户之后在系统 PATH 里找不到；只在本次会话里用的工具装在沙盒里没有问题。
 
@@ -86,7 +86,7 @@
 - **Pi 的 Node 运行时**：Windows 使用入库的 `node.exe`；macOS / Linux 由 `script/fetch-node` 在打包时下载对应架构的官方 Node（`crates/wu/resources/agents/node` 被 `.gitignore` 忽略）并校验 SHA256，因此打包机需要能访问 `nodejs.org`。打包脚本在缺少 `node`、`dsh-acp` 或 `node_modules` 时都会失败，不再发出缺少智能体的包。
 - 仓库直接提交了 `crates/wu/resources/agents/` 下的运行时（`node_modules` 约 16k 个文件、`node.exe` 约 90MB）。这样做是因为打包脚本不做 `npm install`；如果要瘦身，需要先把“构建时下载/安装运行时”接进 `bundle-*` 与 CI，并重写 git 历史。
 - **DeepSeek** 需要 `DEEPSEEK_API_KEY`（或 `dsh-acp --api-key`）；当前通过环境变量传入，后续可在设置页补充输入框。
-- Pi 每次启动都会从 `~/.pi/agent` 镜像模型、凭据和设置；若本机没有 Pi 配置，则需要在终端执行一次 `pi` 登录/配置，或用 cc-switch 写入一份。因为每次都会重新镜像，在 WuIDE 里换的模型会被全局 Pi 默认值覆盖回去。
+- 若本机没有 Pi 配置，首次启动无法导入模型/凭据，需要在终端执行一次 `pi` 登录/配置，或用 cc-switch 写入一份。首次导入之后沙盒副本就是唯一来源：cc-switch 的后续切换不会自动生效，需要在「设置 → 智能体」点「从全局配置重新同步 Pi」手动拉取。
 - Pi 的隔离 `$HOME`（`Wu/agents/pi-home`）里存着 API 凭据和完整会话记录，现在目录是 `0700`、文件是 `0600`（`acp.rs` 的 `restrict_to_owner`）。在修复之前它跟 umask 走，默认是 `0755`/`0644`，同机其他用户可读。
 - **自动更新只校验完整性，不校验身份**：客户端比对的是 GitHub 为资产发布的 SHA-256 digest，能发现传输损坏，但不能证明文件是谁构建的。任何能向本仓库发 release 的人（token 泄露、CI 被投毒）都能把代码推到所有安装上。
 

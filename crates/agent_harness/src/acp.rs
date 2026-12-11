@@ -524,9 +524,9 @@ async fn drive(
 /// user's existing model/credential files (but not their globally installed
 /// extensions, which would need `npm` at runtime).
 ///
-/// The model, credential and settings files are mirrored from the user's global
-/// Pi config on every launch, so a profile switch in cc-switch (which writes
-/// that config) reaches the bundled Pi without wiping the isolated home.
+/// The first launch imports the global Pi config. Later launches keep the
+/// sandbox copy once it was edited there, so a model chosen in WuIDE is not
+/// replaced by the global default on the next turn.
 fn prepare_pi_home(program: &Path, agent_root: &Path) -> Option<(PathBuf, PathBuf)> {
     // The per-user directory that holds each agent's isolated plugins,
     // credentials and session state. `paths` owns the location, including the
@@ -554,34 +554,9 @@ fn prepare_pi_home(program: &Path, agent_root: &Path) -> Option<(PathBuf, PathBu
 
     let settings_path = agent_dir.join("settings.json");
     if let Some(source_agent) = source_pi_agent_dir() {
-        for name in ["auth.json", "models.json", "models-store.json"] {
-            let from = source_agent.join(name);
-            if from.is_file() {
-                let to = agent_dir.join(name);
-                if let Err(error) = std::fs::copy(&from, &to) {
-                    log::warn!("failed to sync Pi {name:?}: {error}");
-                } else if let Err(error) = restrict_to_owner(&to) {
-                    log::warn!("failed to restrict permissions on {to:?}: {error}");
-                }
-            }
-        }
-        // Mirror the settings on every launch as well: cc-switch rewrites them
-        // when the user switches profiles, and the bundled Pi has to follow.
-        // Globally installed packages and `enabledModels` are dropped because
-        // they need npm at runtime.
-        if let Some(settings) = read_json(&source_agent.join("settings.json")) {
-            if let Err(error) = write_json_file(&settings_path, &isolated_pi_settings(&settings)) {
-                log::warn!("failed to mirror Pi settings: {error}");
-            }
-        } else if !settings_path.exists() {
-            if let Err(error) = std::fs::write(&settings_path, "{}") {
-                log::warn!("failed to write Pi settings: {error}");
-            }
-        }
+        mirror_pi_config(&source_agent, &agent_dir);
     } else if !settings_path.exists() {
-        if let Err(error) = std::fs::write(&settings_path, "{}") {
-            log::warn!("failed to write Pi settings: {error}");
-        }
+        write_empty_pi_settings(&settings_path);
     }
 
     // Git looks up its identity under $HOME, which is isolated for Pi. Mirror
@@ -1005,7 +980,13 @@ fn mirror_file(source: &Path, copy: &Path, label: &str) {
             return;
         }
     };
-    let source_digest = digest(&source_bytes);
+    mirror_bytes(&source_bytes, source, copy, label);
+}
+
+/// The same mirror as `mirror_file`, for a copy whose contents are derived from
+/// the source file rather than byte-identical to it.
+fn mirror_bytes(source_bytes: &[u8], source: &Path, copy: &Path, label: &str) {
+    let source_digest = digest(source_bytes);
     let record_path = mirror_record_path(copy);
     let current = match std::fs::read(copy) {
         Ok(bytes) => Some(bytes),
@@ -1070,13 +1051,13 @@ fn mirror_file(source: &Path, copy: &Path, label: &str) {
             None => {}
         }
     }
-    if let Err(error) = write_file_atomically(copy, &source_bytes) {
+    if let Err(error) = write_file_atomically(copy, source_bytes) {
         log::warn!("failed to mirror the {label} to {copy:?}: {error}");
         return;
     }
     let record = MirrorRecord {
         source: source_digest,
-        copy: digest(&source_bytes),
+        copy: digest(source_bytes),
         adopted: false,
     };
     if let Err(error) = write_mirror_record(&record_path, &record) {
@@ -1107,6 +1088,118 @@ fn written_after(copy: &Path, source: &Path) -> bool {
         // costs one log line, a copy that is dropped is lost work.
         _ => true,
     }
+}
+
+/// Import the global Pi config on the first launch, then leave the sandbox
+/// copies alone once they were changed there. The per-file ledger is what tells
+/// a sandbox edit from an unchanged mirror.
+fn mirror_pi_config(source_agent: &Path, agent_dir: &Path) {
+    for name in ["auth.json", "models.json", "models-store.json"] {
+        let source = source_agent.join(name);
+        if source.is_file() {
+            mirror_file(&source, &agent_dir.join(name), name);
+        }
+    }
+    let settings_source = source_agent.join("settings.json");
+    let settings_copy = agent_dir.join("settings.json");
+    if settings_source.is_file() {
+        mirror_pi_settings(&settings_source, &settings_copy);
+    } else if !settings_copy.exists() {
+        write_empty_pi_settings(&settings_copy);
+    }
+}
+
+/// Mirror settings through the same ledger, comparing against what Wu actually
+/// writes: globally installed packages and `enabledModels` need `npm` at
+/// runtime and are dropped from the sandbox copy.
+fn mirror_pi_settings(source: &Path, copy: &Path) {
+    let Some(settings) = read_json(source) else {
+        return;
+    };
+    let Ok(text) = serde_json::to_string_pretty(&isolated_pi_settings(&settings)) else {
+        log::warn!("failed to serialize the mirrored Pi settings");
+        return;
+    };
+    mirror_bytes(text.as_bytes(), source, copy, "Pi settings");
+}
+
+fn write_empty_pi_settings(path: &Path) {
+    if let Err(error) = std::fs::write(path, "{}") {
+        log::warn!("failed to write Pi settings: {error}");
+    }
+}
+
+/// Explicitly replace the sandbox copies with the global Pi config, for users
+/// who change profiles in cc-switch after making a selection inside WuIDE.
+/// Returns the number of files refreshed.
+pub fn resync_pi_from_global() -> std::io::Result<usize> {
+    let Some(source_agent) = source_pi_agent_dir().filter(|path| path.is_dir()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no global Pi agent directory",
+        ));
+    };
+    let agent_dir = paths::agents_data_dir()
+        .join("pi-home")
+        .join(".pi")
+        .join("agent");
+    std::fs::create_dir_all(&agent_dir)?;
+    if let Err(error) = restrict_to_owner(&agent_dir) {
+        log::warn!("failed to restrict permissions on {agent_dir:?}: {error}");
+    }
+    let refreshed = force_mirror_pi_config(&source_agent, &agent_dir)?;
+    if refreshed == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no Pi config files in the global agent directory",
+        ));
+    }
+    ensure_local_pi_provider(&agent_dir, &agent_dir.join("settings.json"))?;
+    Ok(refreshed)
+}
+
+fn force_mirror_pi_config(source_agent: &Path, agent_dir: &Path) -> std::io::Result<usize> {
+    let mut refreshed = 0;
+    for name in ["auth.json", "models.json", "models-store.json"] {
+        let source = source_agent.join(name);
+        if !source.is_file() {
+            continue;
+        }
+        let copy = agent_dir.join(name);
+        forget_mirror(&copy)?;
+        mirror_file(&source, &copy, name);
+        if std::fs::read(&copy)? != std::fs::read(&source)? {
+            return Err(std::io::Error::other(format!("failed to refresh Pi {name}")));
+        }
+        refreshed += 1;
+    }
+    let settings_source = source_agent.join("settings.json");
+    let settings_copy = agent_dir.join("settings.json");
+    if settings_source.is_file() {
+        forget_mirror(&settings_copy)?;
+        mirror_pi_settings(&settings_source, &settings_copy);
+        let Some(settings) = read_json(&settings_source) else {
+            return Err(std::io::Error::other("failed to read global Pi settings"));
+        };
+        let expected = serde_json::to_string_pretty(&isolated_pi_settings(&settings))
+            .map_err(std::io::Error::other)?;
+        if std::fs::read(&settings_copy)? != expected.as_bytes() {
+            return Err(std::io::Error::other("failed to refresh Pi settings"));
+        }
+        refreshed += 1;
+    }
+    Ok(refreshed)
+}
+
+fn forget_mirror(copy: &Path) -> std::io::Result<()> {
+    for path in [copy.to_path_buf(), mirror_record_path(copy)] {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 /// Guarantee the isolated Pi home points at a provider it can actually use.
@@ -2495,6 +2588,129 @@ mod tests {
             !pi_home.join(".gitconfig").exists(),
             "a missing user config must not produce an empty file"
         );
+    }
+
+    fn write_global_pi_config(source: &Path) {
+        std::fs::create_dir_all(source).unwrap();
+        std::fs::write(source.join("auth.json"), r#"{"global":{"apiKey":"key"}}"#).unwrap();
+        std::fs::write(
+            source.join("models.json"),
+            r#"{"providers":{"global":{"apiKey":"key","models":[{"id":"m1"}]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            source.join("models-store.json"),
+            r#"{"providers":{"global":{}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            source.join("settings.json"),
+            r#"{"defaultProvider":"global","defaultModel":"m1","packages":["npm:extension"]}"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn pi_first_launch_imports_the_global_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("global").join(".pi").join("agent");
+        let agent_dir = dir.path().join("pi-home").join(".pi").join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        write_global_pi_config(&source);
+
+        mirror_pi_config(&source, &agent_dir);
+
+        for name in ["auth.json", "models.json", "models-store.json"] {
+            assert_eq!(
+                std::fs::read_to_string(agent_dir.join(name)).unwrap(),
+                std::fs::read_to_string(source.join(name)).unwrap(),
+                "{name} was not imported"
+            );
+            assert!(mirror_record_path(&agent_dir.join(name)).is_file());
+        }
+        let settings: Value = serde_json::from_str(
+            &std::fs::read_to_string(agent_dir.join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(settings["defaultProvider"], "global");
+        assert_eq!(settings["defaultModel"], "m1");
+        assert!(settings.get("packages").is_none());
+        assert!(mirror_record_path(&agent_dir.join("settings.json")).is_file());
+    }
+
+    #[test]
+    fn pi_an_in_app_model_change_survives_later_launches() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("global").join(".pi").join("agent");
+        let agent_dir = dir.path().join("pi-home").join(".pi").join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        write_global_pi_config(&source);
+        mirror_pi_config(&source, &agent_dir);
+
+        let edited_settings = r#"{"defaultProvider":"global","defaultModel":"m2"}"#;
+        let edited_models = r#"{"providers":{"custom":{"apiKey":"key","models":[{"id":"m2"}]}}}"#;
+        std::fs::write(agent_dir.join("settings.json"), edited_settings).unwrap();
+        std::fs::write(agent_dir.join("models.json"), edited_models).unwrap();
+        std::fs::write(
+            source.join("settings.json"),
+            r#"{"defaultProvider":"other","defaultModel":"m3"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            source.join("models.json"),
+            r#"{"providers":{"other":{"apiKey":"key","models":[{"id":"m3"}]}}}"#,
+        )
+        .unwrap();
+
+        mirror_pi_config(&source, &agent_dir);
+        mirror_pi_config(&source, &agent_dir);
+
+        assert_eq!(
+            std::fs::read_to_string(agent_dir.join("settings.json")).unwrap(),
+            edited_settings
+        );
+        assert_eq!(
+            std::fs::read_to_string(agent_dir.join("models.json")).unwrap(),
+            edited_models
+        );
+    }
+
+    #[test]
+    fn pi_an_explicit_resync_refreshes_edited_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("global").join(".pi").join("agent");
+        let agent_dir = dir.path().join("pi-home").join(".pi").join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        write_global_pi_config(&source);
+        mirror_pi_config(&source, &agent_dir);
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            r#"{"defaultProvider":"global","defaultModel":"m2"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            source.join("settings.json"),
+            r#"{"defaultProvider":"other","defaultModel":"m3","packages":["npm:x"]}"#,
+        )
+        .unwrap();
+
+        let refreshed = force_mirror_pi_config(&source, &agent_dir).unwrap();
+
+        assert_eq!(refreshed, 4);
+        let settings: Value = serde_json::from_str(
+            &std::fs::read_to_string(agent_dir.join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(settings["defaultProvider"], "other");
+        assert_eq!(settings["defaultModel"], "m3");
+        assert!(settings.get("packages").is_none());
+
+        mirror_pi_config(&source, &agent_dir);
+        let settings: Value = serde_json::from_str(
+            &std::fs::read_to_string(agent_dir.join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(settings["defaultModel"], "m3");
     }
 
     #[cfg(unix)]
