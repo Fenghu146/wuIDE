@@ -15,7 +15,7 @@ use gpui::{
 };
 use i18n::t;
 use path::{PathStyle, rel_path::RelPath};
-use project::{Project, ProjectPath};
+use project::{Project, ProjectItem, ProjectPath};
 use settings::Settings as _;
 use ui::prelude::*;
 use ui::{Checkbox, Tooltip};
@@ -84,9 +84,48 @@ pub struct RepoMapPanel {
     building: HashSet<WorktreeId>,
     /// Whether function-body variables are listed.
     include_locals: bool,
+    /// Which context view the agent gets by default for this project.
+    level: ContextLevel,
     active: bool,
     _refresh_task: Task<()>,
     _symbol_task: Task<()>,
+}
+
+/// The context size the IDE asks the MCP server for. The default stays `full`;
+/// the button only writes the chosen level into the working-set snapshot, so
+/// nothing about the panel's own rendering changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ContextLevel {
+    #[default]
+    Full,
+    Outline,
+    WorkingSet,
+}
+
+impl ContextLevel {
+    fn next(self) -> Self {
+        match self {
+            Self::Full => Self::Outline,
+            Self::Outline => Self::WorkingSet,
+            Self::WorkingSet => Self::Full,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Outline => "outline",
+            Self::WorkingSet => "working_set",
+        }
+    }
+
+    fn label(self) -> gpui::SharedString {
+        match self {
+            Self::Full => t!("Full"),
+            Self::Outline => t!("Outline"),
+            Self::WorkingSet => t!("Working set"),
+        }
+    }
 }
 
 /// A symbol map plus a path index, so rendering a file row does not scan the
@@ -235,6 +274,7 @@ impl RepoMapPanel {
                 symbol_maps: HashMap::default(),
                 building: HashSet::default(),
                 include_locals: false,
+                level: ContextLevel::default(),
                 active: false,
                 _refresh_task: Task::ready(()),
                 _symbol_task: Task::ready(()),
@@ -440,6 +480,50 @@ impl RepoMapPanel {
         (json, symbols)
     }
 
+    /// Hands the agent the files it is likely working on, plus the chosen level.
+    ///
+    /// This is a hint in a snapshot, not a live channel: rebuilding the map and
+    /// clicking the level button both refresh it, and a missing file only means
+    /// the agent should pass `paths` itself.
+    fn write_working_sets(&self, cx: &App) {
+        let project = self.project.read(cx);
+        let buffer_store = project.buffer_store().read(cx);
+        let buffers: Vec<_> = buffer_store.buffers().collect();
+        let dir = paths::working_set_snapshots_dir();
+        for structure in &self.structures {
+            let mut open = Vec::new();
+            let mut dirty = Vec::new();
+            for buffer in &buffers {
+                let buffer = buffer.read(cx);
+                let Some(project_path) = buffer.project_path(cx) else {
+                    continue;
+                };
+                if project_path.worktree_id != structure.worktree_id {
+                    continue;
+                }
+                let path = project_path.path.display(path::PathStyle::Unix).into_owned();
+                if buffer.is_dirty() && !dirty.contains(&path) {
+                    dirty.push(path.clone());
+                }
+                if !open.contains(&path) {
+                    open.push(path);
+                }
+            }
+            if let Err(error) = snapshot::write_working_set(
+                &structure.root_path,
+                &dir,
+                &open,
+                &dirty,
+                Some(self.level.as_str()),
+            ) {
+                log::error!(
+                    "failed to write the working-set snapshot for {:?}: {error}",
+                    structure.root_path
+                );
+            }
+        }
+    }
+
     /// Starts background symbol builds for worktrees that are not being built.
     ///
     /// A worktree whose map is already shown is rebuilt too: the build reuses
@@ -501,6 +585,7 @@ impl RepoMapPanel {
                     log::error!("failed to write the repo map snapshot for {root_path:?}: {error}");
                 }
                 this.update_in(cx, |panel, _window, cx| {
+                    panel.write_working_sets(cx);
                     panel.building.remove(&worktree_id);
                     panel
                         .symbol_maps
@@ -579,6 +664,19 @@ impl RepoMapPanel {
                                     .color(Color::Muted),
                                 )
                             }),
+                    )
+                    .child(
+                        Button::new(("context-level", ix), self.level.label())
+                            .label_size(LabelSize::Small)
+                            .tooltip(Tooltip::text(t!(
+                                "Context level: {level}",
+                                level = self.level.label()
+                            )))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                this.level = this.level.next();
+                                this.write_working_sets(cx);
+                                cx.notify();
+                            })),
                     )
                     .child(
                         Checkbox::new(("include-locals", ix), self.include_locals.into())

@@ -263,6 +263,15 @@ pub fn diagnostics_snapshots_dir() -> PathBuf {
     pi_agent_dir().join("diagnostics")
 }
 
+/// Where the IDE drops the working set (open and dirty paths, plus the chosen
+/// context level) for the bundled `wu-repo-map` MCP server.
+///
+/// Same key and layout as the other two snapshots, so one project's files sit
+/// together and the server can find them from `PI_CODING_AGENT_DIR`.
+pub fn working_set_snapshots_dir() -> PathBuf {
+    pi_agent_dir().join("working-set")
+}
+
 /// The stable file name Wu gives one project root's snapshot.
 ///
 /// The MCP server only sees its working directory, so both sides normalize the

@@ -26,12 +26,17 @@ const {
   SNAPSHOT_VERSION,
   callTool,
   diagnosticsRefreshPath,
+  loadWorkingSet,
   omittedPathLimit,
   renderDiagnostics,
+  renderOutline,
   renderRepoMap,
   renderSymbols,
+  renderWorkingSet,
   repoMapFreshnessLine,
+  resolveLevel,
   snapshotPath,
+  workingSetPath,
 } = require("./server.js");
 
 const workdir = mkdtempSync(join(tmpdir(), "wu-repo-map-test-"));
@@ -314,6 +319,160 @@ test("a snapshot without a timestamp does not start with an age line", () => {
     const text = textFromTool(doc({ files: page.files }), tool, args);
     assert.doesNotMatch(text, /^Map written/, `${tool} must leave a version-1 page alone`);
     assert.match(text, /kept/, `${tool} must still render the page`);
+  }
+});
+
+// An opt-in level never changes the paged `full` rendering: it selects one of
+// two smaller renderers, and an unknown level falls back to the default.
+const layered = doc({
+  generated_at: new Date().toISOString(),
+  files: [
+    {
+      path: "src/main.rs",
+      dep_paths: ["src/lib.rs"],
+      symbols: [
+        { name: "main", line: 1, kind: "function" },
+        { name: "CONFIG", line: 3, kind: "constant" },
+      ],
+    },
+    {
+      path: "src/lib.rs",
+      symbols: [{ name: "library", line: 2, kind: "function" }],
+    },
+  ],
+  empty_files: ["src/empty.rs"],
+});
+
+test("resolveLevel prefers an explicit level, then the IDE, then full", () => {
+  assert.equal(resolveLevel("outline", { version: 1, open: [], dirty: [], level: "working_set" }), "outline");
+  assert.equal(resolveLevel(undefined, { version: 1, open: [], dirty: [], level: "working_set" }), "working_set");
+  assert.equal(resolveLevel("bogus", { version: 1, open: [], dirty: [], level: "outline" }), "full");
+  assert.equal(resolveLevel(undefined, { version: 1, open: [], dirty: [] }), "full");
+});
+
+test("the outline names directories, representatives, empty files and dependency edges", () => {
+  const text = renderOutline(layered, {
+    limit: 40,
+    offset: 0,
+    filesOnly: false,
+    includeLocals: false,
+  });
+  assert.match(text, /^## Outline\n/);
+  assert.match(text, /3 files, 1 dependency edges \(budget 2000 chars\)\./);
+  assert.match(text, /src\/\n  main\.rs — function main \(1\)、constant CONFIG \(3\) → src\/lib\.rs\n/);
+  assert.match(text, /  lib\.rs — function library \(2\)\n/);
+  assert.match(text, /  empty\.rs — parsed, but defines nothing\n/);
+});
+
+test("the working set renders full symbols and the resolved dependency target", () => {
+  const text = renderWorkingSet(
+    layered,
+    { limit: 40, offset: 0, filesOnly: false, includeLocals: false },
+    ["./src/main.rs"],
+    undefined,
+  );
+  assert.match(text, /^## Working set\n/);
+  assert.match(text, /1 files requested, 1 dependency files included, 0 not in the map/);
+  assert.match(text, /`src\/main\.rs`\n- function main \(line 1\)/);
+  assert.match(text, /`src\/lib\.rs` \(dependency\)\n- function library \(line 2\)/);
+  assert.match(text, /Diagnostics: no diagnostics snapshot available\./);
+  assert.doesNotMatch(text, /empty\.rs/);
+});
+
+test("repo_map dispatches outline and working_set levels as the agent asks", () => {
+  const outline = textFromTool(layered, "repo_map", { level: "outline" });
+  assert.match(outline, /## Outline\n/);
+  assert.match(outline, /→ src\/lib\.rs/);
+
+  const working = textFromTool(layered, "repo_map", {
+    level: "working_set",
+    paths: ["src/main.rs"],
+  });
+  assert.match(working, /## Working set\n/);
+  assert.match(working, /`src\/lib\.rs` \(dependency\)/);
+
+  const fallback = textFromTool(layered, "repo_map", { level: "unexpected" });
+  assert.match(fallback, /## Repository map\n/);
+});
+
+test("the panel's working-set snapshot supplies the level, paths and diagnostics", () => {
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const agentDir = mkdtempSync(join(tmpdir(), "wu-working-set-"));
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  try {
+    const mapPath = snapshotPath();
+    assert.ok(mapPath);
+    mkdirSync(dirname(mapPath), { recursive: true });
+    writeFileSync(mapPath, JSON.stringify(layered));
+
+    const workingSetFilePath = workingSetPath();
+    assert.ok(workingSetFilePath);
+    mkdirSync(dirname(workingSetFilePath), { recursive: true });
+    writeFileSync(
+      workingSetFilePath,
+      JSON.stringify({ version: 1, open: ["src/main.rs"], dirty: [], level: "working_set" }),
+    );
+    assert.equal(loadWorkingSet().level, "working_set");
+
+    const refreshPath = diagnosticsRefreshPath();
+    assert.ok(refreshPath);
+    const diagnosticsPath = refreshPath.replace(/\.refresh$/, ".json");
+    mkdirSync(dirname(diagnosticsPath), { recursive: true });
+    writeFileSync(
+      diagnosticsPath,
+      JSON.stringify({
+        version: 1,
+        generated_at: new Date().toISOString(),
+        items: [
+          {
+            path: "src/main.rs",
+            line: 2,
+            column: 1,
+            severity: "error",
+            code: "E0308",
+            message: "mismatched types",
+            source: "rustc",
+          },
+        ],
+      }),
+    );
+
+    const result = callTool("repo_map", {});
+    assert.ok(result);
+    const text = result.content[0].text;
+    assert.match(text, /## Working set\n/);
+    assert.match(text, /`src\/main\.rs`\n- function main \(line 1\)/);
+    assert.match(text, /- src\/main\.rs:2:1 error \(E0308\) mismatched types/);
+
+    // An explicit level overrides the one the IDE chose.
+    const full = callTool("repo_map", { level: "full" });
+    assert.ok(full);
+    assert.match(full.content[0].text, /## Repository map\n/);
+  } finally {
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+  }
+});
+
+test("a missing or malformed working-set snapshot is only an empty hint", () => {
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const agentDir = mkdtempSync(join(tmpdir(), "wu-working-set-missing-"));
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const expected = { version: 1, open: [], dirty: [] };
+  try {
+    assert.deepEqual(loadWorkingSet(), expected);
+    const path = workingSetPath();
+    assert.ok(path);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, "{not json");
+    assert.deepEqual(loadWorkingSet(), expected);
+    writeFileSync(path, JSON.stringify({ version: 99, open: [], dirty: [] }));
+    assert.deepEqual(loadWorkingSet(), expected);
+  } finally {
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
   }
 });
 

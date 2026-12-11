@@ -81,6 +81,15 @@ const DIAGNOSTIC_SEVERITIES = new Set(["error", "warning", "info"]);
 // records the real budget in the snapshot so both sides render identically.
 const FALLBACK_MAX_CHARS = 48_000;
 const FOLD_THRESHOLD = 3;
+// The three explicit context levels. Mirrors the budgets in
+// `repo_wiki::symbol_map::{MAX_OUTLINE_CHARS, MAX_WORKING_SET_CHARS}`; `full`
+// keeps the original paged rendering and its 40k-character budget.
+const MAX_OUTLINE_CHARS = 2_000;
+const MAX_WORKING_SET_CHARS = 8_000;
+const OUTLINE_SYMBOLS_PER_FILE = 3;
+const WORKING_SET_VERSION = 1;
+const MAX_WORKING_SET_DIAGNOSTICS = 50;
+const REPO_MAP_LEVELS = new Set(["outline", "working_set", "full"]);
 
 const NO_SNAPSHOT =
   "No repository map snapshot is available yet. Ask the user to open the Repository Map " +
@@ -170,6 +179,7 @@ const SOURCE_EXTENSIONS = new Set([
  * @property {number} [in]
  * @property {number} [out]
  * @property {number} [deps]
+ * @property {string[]} [dep_paths] Resolved import targets, added after v2.
  * @property {SnapshotSymbol[]} symbols
  */
 
@@ -203,8 +213,10 @@ const SOURCE_EXTENSIONS = new Set([
 
 /**
  * The version 2 document `repo_wiki::snapshot::to_json` emits, with every field
- * present. Only the test's contract check uses it.
- * @typedef {Required<SnapshotDoc> & { files: Required<SnapshotFile>[] }} SnapshotDocV2
+ * present. `dep_paths` was added without bumping the version, so it stays
+ * optional even here. Only the test's contract check uses this type.
+ * @typedef {Omit<Required<SnapshotFile>, "dep_paths"> & { dep_paths?: string[] }} CurrentSnapshotFile
+ * @typedef {Required<SnapshotDoc> & { files: CurrentSnapshotFile[] }} SnapshotDocV2
  */
 
 /**
@@ -229,6 +241,19 @@ const SOURCE_EXTENSIONS = new Set([
  * @property {DiagnosticItem[]} items
  * @property {boolean} [truncated]
  */
+
+/**
+ * The optional document the repo map panel writes: open and dirty paths plus
+ * the level the user chose in the IDE. Missing files are an empty working set,
+ * not an error, so a fresh checkout still gets the default `full` map.
+ * @typedef {object} WorkingSetDoc
+ * @property {number} version
+ * @property {string[]} open
+ * @property {string[]} dirty
+ * @property {"outline" | "working_set" | "full"} [level]
+ */
+
+/** @typedef {"outline" | "working_set" | "full"} RepoMapLevel */
 
 /**
  * The page `repo_map` asks for.
@@ -410,6 +435,98 @@ function loadDiagnosticsSnapshot() {
     return { error: STALE_DIAGNOSTICS_SNAPSHOT };
   }
   return { doc };
+}
+
+/** @returns {string | null} */
+function workingSetPath() {
+  const agentDir = process.env.PI_CODING_AGENT_DIR;
+  if (!agentDir) return null;
+  return join(agentDir, "working-set", `${projectKey(process.cwd())}.json`);
+}
+
+/**
+ * The IDE's hint about which files the agent is working on. A missing, invalid
+ * or old document simply means no hint: `paths` from the agent or `full` wins.
+ * @returns {WorkingSetDoc}
+ */
+function loadWorkingSet() {
+  /** @type {WorkingSetDoc} */
+  const empty = { version: WORKING_SET_VERSION, open: [], dirty: [] };
+  const path = workingSetPath();
+  if (!path) return empty;
+  let text;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch {
+    return empty;
+  }
+  /** @type {WorkingSetDoc} */
+  let doc;
+  try {
+    doc = JSON.parse(text);
+  } catch {
+    return empty;
+  }
+  if (
+    !doc ||
+    doc.version !== WORKING_SET_VERSION ||
+    !Array.isArray(doc.open) ||
+    !Array.isArray(doc.dirty)
+  ) {
+    return empty;
+  }
+  return doc;
+}
+
+/**
+ * Dirty buffers first, then the rest of the open ones, deduplicated. Both come
+ * from the IDE's buffers, so they are project-relative already.
+ * @param {WorkingSetDoc} doc
+ * @returns {string[]}
+ */
+function workingSetPaths(doc) {
+  /** @type {string[]} */
+  const paths = [];
+  for (const value of [...doc.dirty, ...doc.open]) {
+    if (typeof value !== "string") continue;
+    const path = normalizePath(value);
+    if (path && !paths.includes(path)) paths.push(path);
+  }
+  return paths;
+}
+
+/**
+ * An explicit `level` wins; otherwise the IDE's panel choice applies; with
+ * neither, `full` keeps the original behaviour.
+ * @param {unknown} requested
+ * @param {WorkingSetDoc} workingSet
+ * @returns {RepoMapLevel}
+ */
+function resolveLevel(requested, workingSet) {
+  if (typeof requested === "string") {
+    // An explicit but unknown level must not silently inherit the IDE's choice.
+    return REPO_MAP_LEVELS.has(requested) ? /** @type {RepoMapLevel} */ (requested) : "full";
+  }
+  if (
+    typeof workingSet.level === "string" &&
+    REPO_MAP_LEVELS.has(workingSet.level)
+  ) {
+    return /** @type {RepoMapLevel} */ (workingSet.level);
+  }
+  return "full";
+}
+
+/** @param {unknown} value @returns {string[]} */
+function explicitPaths(value) {
+  if (!Array.isArray(value)) return [];
+  /** @type {string[]} */
+  const paths = [];
+  for (const entry of value) {
+    if (typeof entry !== "string") continue;
+    const path = normalizePath(entry);
+    if (path && !paths.includes(path)) paths.push(path);
+  }
+  return paths;
 }
 
 /** @param {unknown} path @returns {string} */
@@ -996,6 +1113,266 @@ function renderDiagnostics(doc, options) {
   return `${text}\n`;
 }
 
+/**
+ * The whole snapshot, including files that parsed but define nothing. Rust's
+ * `SymbolMap::files` holds both; the v2 snapshot splits them into `files` and
+ * `empty_files`, so both renderers have to put them back together.
+ * @param {SnapshotDoc} doc
+ * @returns {SnapshotFile[]}
+ */
+function docEntries(doc) {
+  return [
+    ...doc.files,
+    ...(Array.isArray(doc.empty_files)
+      ? doc.empty_files.map((path) => ({ path, symbols: [] }))
+      : []),
+  ];
+}
+
+/**
+ * Mirrors `digest_symbols`: top-level kinds first, then members, never locals.
+ * @param {SnapshotSymbol[]} symbols
+ * @param {number} limit
+ * @returns {SnapshotSymbol[]}
+ */
+function representativeSymbols(symbols, limit) {
+  const topLevel = new Set([
+    "function",
+    "class",
+    "struct",
+    "enum",
+    "macro",
+    "constant",
+    "trait",
+    "interface",
+    "module",
+    "type",
+  ]);
+  return symbols
+    .filter((symbol) => !symbol.local)
+    .sort((left, right) => Number(topLevel.has(right.kind)) - Number(topLevel.has(left.kind)))
+    .slice(0, limit);
+}
+
+/** @typedef {{children: Record<string, OutlineDir>, files: SnapshotFile[]}} OutlineDir */
+
+/**
+ * The outline's rows as `[line, isFile]`, so the renderer can count only the
+ * files it printed and leave the directory headers out of the omitted total.
+ * @param {SnapshotDoc} doc
+ * @returns {Array<[string, boolean]>}
+ */
+function outlineRows(doc) {
+  /** @type {OutlineDir} */
+  const root = { children: {}, files: [] };
+  for (const file of docEntries(doc)) {
+    const parts = file.path.split("/");
+    parts.pop();
+    let node = root;
+    for (const part of parts) {
+      if (!node.children[part]) node.children[part] = { children: {}, files: [] };
+      node = node.children[part];
+    }
+    node.files.push(file);
+  }
+
+  /** @type {Array<[string, boolean]>} */
+  const rows = [];
+  /**
+   * @param {OutlineDir} node
+   * @param {number} depth
+   */
+  const walk = (node, depth) => {
+    const indent = "  ".repeat(depth);
+    for (const name of Object.keys(node.children).sort()) {
+      rows.push([`${indent}${name}/\n`, false]);
+      walk(node.children[name], depth + 1);
+    }
+    for (const file of node.files) {
+      const name = file.path.split("/").pop() || file.path;
+      let line = `${indent}${name}`;
+      const representatives = representativeSymbols(file.symbols || [], OUTLINE_SYMBOLS_PER_FILE);
+      if (representatives.length === 0) {
+        line += " — parsed, but defines nothing";
+      } else {
+        line += ` — ${representatives.map((symbol) => `${symbol.kind} ${symbol.name} (${symbol.line})`).join("、")}`;
+      }
+      const depPaths = Array.isArray(file.dep_paths) ? [...file.dep_paths].sort() : [];
+      if (depPaths.length > 0) {
+        const extra = Math.max(0, depPaths.length - OUTLINE_SYMBOLS_PER_FILE);
+        line += ` → ${depPaths.slice(0, OUTLINE_SYMBOLS_PER_FILE).join(", ")}`;
+        if (extra > 0) line += ` (+${extra} more)`;
+      }
+      rows.push([`${line}\n`, true]);
+    }
+  };
+  walk(root, 0);
+  return rows;
+}
+
+/**
+ * L0: a directory tree with three representative definitions per file and the
+ * resolved dependency edges. Mirrors `SymbolMap::to_outline`.
+ * @param {SnapshotDoc} doc
+ * @param {RepoMapOptions} options
+ * @returns {string}
+ */
+function renderOutline(doc, options) {
+  const entries = docEntries(doc);
+  const edges = entries.reduce((total, file) => total + (file.dep_paths || []).length, 0);
+  const header =
+    `## Outline\n\n${entries.length} files, ${edges} dependency edges ` +
+    `(budget ${MAX_OUTLINE_CHARS} chars).\n`;
+  const legacyNote = options.legacy ? `${LEGACY_SNAPSHOT}\n` : "";
+  const reserve = `… +${entries.length} more files\n`.length + legacyNote.length;
+  const budget = Math.max(0, MAX_OUTLINE_CHARS - header.length - reserve);
+  let text = header;
+  let written = 0;
+  let used = 0;
+  for (const [line, isFile] of outlineRows(doc)) {
+    const cost = line.length;
+    if (used + cost > budget && written > 0) break;
+    used += cost;
+    text += line;
+    if (isFile) written += 1;
+  }
+  const remaining = entries.length - written;
+  if (remaining > 0) text += `… +${remaining} more files\n`;
+  return text + legacyNote;
+}
+
+/**
+ * One file of the working set; `symbols` is uncapped except for the shared
+ * 40-definition cap, which names the `symbols` tool for the rest.
+ * @param {SnapshotFile} file
+ * @param {boolean} dependency
+ * @returns {string}
+ */
+function workingSetFileBlock(file, dependency) {
+  let block = `\n\`${file.path}\``;
+  if (dependency) block += " (dependency)";
+  if (!file.symbols || file.symbols.length === 0) {
+    return `${block} — parsed, but defines nothing\n`;
+  }
+  block += "\n";
+  const visible = file.symbols.filter((symbol) => !symbol.local);
+  const kept = Math.min(visible.length, MAX_SYMBOLS_PER_FILE);
+  for (const line of symbolLines(visible.slice(0, kept), true)) block += `${line}\n`;
+  if (kept < visible.length) {
+    block += `… +${visible.length - kept} more symbols (call \`symbols\` for this file)\n`;
+  }
+  return block;
+}
+
+/**
+ * Diagnostics restricted to the working-set paths. The diagnostics tool has
+ * its own refresh protocol; here a stale or missing snapshot is named so an
+ * agent does not mistake old errors for the current state.
+ * @param {DiagnosticsDoc | undefined} doc
+ * @param {string[]} paths
+ * @returns {string}
+ */
+function workingSetDiagnostics(doc, paths) {
+  if (!doc) return "Diagnostics: no diagnostics snapshot available.\n";
+  const items = Array.isArray(doc.items) ? doc.items : [];
+  const matched = items.filter((item) => paths.some((path) => matchesPath(item, path)));
+  const head = ["Diagnostics:"];
+  if (isStaleDiagnostics(doc, Date.now())) {
+    head.push("The snapshot is old; refresh the Problems panel in Wu before relying on it.");
+  }
+  if (matched.length === 0) {
+    return `${head.join("\n")}\nNo diagnostics in these files.\n`;
+  }
+  const shown = matched
+    .slice()
+    .sort(
+      (left, right) =>
+        String(left.path).localeCompare(String(right.path)) ||
+        Number(left.line) - Number(right.line) ||
+        Number(left.column) - Number(right.column),
+    )
+    .slice(0, MAX_WORKING_SET_DIAGNOSTICS);
+  head.push(
+    `showing ${shown.length} of ${matched.length}` +
+      (doc.truncated ? " (the snapshot was capped when Wu wrote it)" : ""),
+  );
+  const lines = shown.map((item) => {
+    const code = item.code ? ` (${item.code})` : "";
+    const message = String(item.message).replace(/\s+/g, " ").trim();
+    return `- ${item.path}:${item.line}:${item.column} ${item.severity}${code} ${message}`;
+  });
+  return `${head.join("\n")}\n${lines.join("\n")}\n`;
+}
+
+/**
+ * L1: full symbols for the requested files, the definitions of their resolved
+ * import targets, and diagnostics in those files. Mirrors
+ * `SymbolMap::to_working_set`; only the diagnostics section is server-side.
+ * @param {SnapshotDoc} doc
+ * @param {RepoMapOptions} options
+ * @param {string[]} paths
+ * @param {DiagnosticsDoc | undefined} diagnosticsDoc
+ * @returns {string}
+ */
+function renderWorkingSet(doc, options, paths, diagnosticsDoc) {
+  const entries = docEntries(doc);
+  /** @type {SnapshotFile[]} */
+  const chosen = [];
+  /** @type {string[]} */
+  const missing = [];
+  const normalizedPaths = paths.map(normalizePath).filter((path) => path.length > 0);
+  for (const path of normalizedPaths) {
+    const entry = entries.find(
+      (candidate) => candidate.path === path || candidate.path.endsWith(`/${path}`),
+    );
+    if (entry) {
+      if (!chosen.includes(entry)) chosen.push(entry);
+    } else if (!missing.includes(path)) {
+      missing.push(path);
+    }
+  }
+  const explicit = chosen.length;
+  const targets = chosen.slice(0, explicit).flatMap((file) => file.dep_paths || []);
+  for (const target of targets) {
+    if (chosen.some((file) => file.path === target)) continue;
+    const entry = entries.find((candidate) => candidate.path === target);
+    if (entry) chosen.push(entry);
+  }
+  const dependencies = chosen.length - explicit;
+  const diagnostics = workingSetDiagnostics(diagnosticsDoc, [
+    ...normalizedPaths,
+    ...chosen.slice(explicit).map((file) => file.path),
+  ]);
+  const header =
+    `## Working set\n\n${explicit} files requested, ${dependencies} dependency files ` +
+    `included, ${missing.length} not in the map (budget ${MAX_WORKING_SET_CHARS} chars).\n`;
+  const reserve =
+    `… +${chosen.length + missing.length} more files\n`.length + diagnostics.length;
+  const budget = Math.max(0, MAX_WORKING_SET_CHARS - header.length - reserve);
+  let text = header;
+  let written = 0;
+  let used = 0;
+  for (let index = 0; index < chosen.length; index += 1) {
+    const block = workingSetFileBlock(chosen[index], index >= explicit);
+    const cost = block.length;
+    if (used + cost > budget && written > 0) break;
+    used += cost;
+    text += block;
+    written += 1;
+  }
+  for (const path of missing) {
+    const line = `\n\`${path}\` is not in the repository map; call \`symbols\` for it.\n`;
+    const cost = line.length;
+    if (used + cost > budget && written > 0) break;
+    used += cost;
+    text += line;
+    written += 1;
+  }
+  const remaining = chosen.length + missing.length - written;
+  if (remaining > 0) text += `… +${remaining} more files\n`;
+  return text + diagnostics;
+}
+
 /** @param {string} line @returns {string} */
 function clipSearchLine(line) {
   const trimmed = line.trim();
@@ -1170,13 +1547,28 @@ const TOOLS = [
   {
     name: "repo_map",
     description:
-      "The project's repository map: files ordered by how many files reference their " +
-      "definitions, then by how much the rest of the repository refers to them, with their " +
-      "top-level definitions. Use `offset` to page and `files_only` to list paths and line " +
-      "counts. Files that are not shown are listed by path at the end.",
+      "The project's repository map. `level` picks a context size: `outline` (directory tree, " +
+      "three representative symbols per file and resolved dependency edges, about 500 tokens), " +
+      "`working_set` (full symbols for the given files, their resolved import targets and the " +
+      "diagnostics in them, about 2k tokens), or `full` (the default paged map). With no " +
+      "`level`, the panel's choice is used; with no `paths`, the IDE's open and dirty files are. " +
+      "Use `offset` to page the full map and `files_only` to list paths and line counts.",
     inputSchema: {
       type: "object",
       properties: {
+        level: {
+          type: "string",
+          enum: ["outline", "working_set", "full"],
+          description:
+            "Which context view to render (default: the level chosen in Wu's Repository Map " +
+            "panel, or full). `outline` and `working_set` ignore paging.",
+        },
+        paths: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Project-relative files for `working_set` (default: the IDE's open and dirty files).",
+        },
         limit: {
           type: "integer",
           minimum: 1,
@@ -1361,17 +1753,34 @@ function callTool(name, args) {
   /** @param {string} page @returns {string} */
   const withFreshness = (page) => (freshness ? `${freshness}\n\n${page}` : page);
   if (name === "repo_map") {
-    return textResult(
-      withFreshness(
-        renderRepoMap(doc, {
-          limit: clampLimit(Number(args && args.limit)),
-          offset: intOption(args && args.offset, 0),
-          filesOnly: Boolean(args && args.files_only),
-          includeLocals,
-          legacy: Boolean(legacy),
-        }),
-      ),
-    );
+    const workingSet = loadWorkingSet();
+    const level = resolveLevel(args && args.level, workingSet);
+    const options = {
+      limit: clampLimit(Number(args && args.limit)),
+      offset: intOption(args && args.offset, 0),
+      filesOnly: Boolean(args && args.files_only),
+      includeLocals,
+      legacy: Boolean(legacy),
+    };
+    if (level === "outline") {
+      return textResult(withFreshness(renderOutline(doc, options)));
+    }
+    if (level === "working_set") {
+      const diagnosticsLoaded = loadDiagnosticsSnapshot();
+      const diagnosticsDoc = "error" in diagnosticsLoaded ? undefined : diagnosticsLoaded.doc;
+      const paths = explicitPaths(args && args.paths);
+      return textResult(
+        withFreshness(
+          renderWorkingSet(
+            doc,
+            options,
+            paths.length > 0 ? paths : workingSetPaths(workingSet),
+            diagnosticsDoc,
+          ),
+        ),
+      );
+    }
+    return textResult(withFreshness(renderRepoMap(doc, options)));
   }
   return textResult(
     withFreshness(
@@ -1450,13 +1859,18 @@ module.exports = {
   SNAPSHOT_VERSION,
   callTool,
   diagnosticsRefreshPath,
+  loadWorkingSet,
   renderDiagnostics,
+  renderOutline,
   renderRepoMap,
   renderSearch,
   renderSymbols,
+  renderWorkingSet,
   searchWorkingTree,
   omittedPathLimit,
   coverageNotes,
   repoMapFreshnessLine,
+  resolveLevel,
   snapshotPath,
+  workingSetPath,
 };

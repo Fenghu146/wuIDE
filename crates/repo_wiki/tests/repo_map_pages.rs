@@ -124,6 +124,22 @@ fn map_from_fixture(doc: &serde_json::Value) -> SymbolMap {
             in_degree: number(file, "in") as u32,
             out_degree: number(file, "out") as u32,
             dep_in_degree: number(file, "deps") as u32,
+            deps: file["dep_paths"]
+                .as_array()
+                .map(|paths| {
+                    paths
+                        .iter()
+                        .map(|path| {
+                            RelPath::new(
+                                Path::new(path.as_str().expect("dependency path is a string")),
+                                path::PathStyle::local(),
+                            )
+                            .expect("valid dependency path")
+                            .into_arc()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
             symbols: file["symbols"]
                 .as_array()
                 .expect("symbols is an array")

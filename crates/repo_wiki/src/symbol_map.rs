@@ -19,7 +19,7 @@
 //! its task as soon as the caller goes away.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -251,6 +251,10 @@ pub struct FileSymbols {
     /// [`resolve_dependencies`], so it is the "certain dependency" count — the
     /// file imports this one, rather than mentioning a name this one also uses.
     pub dep_in_degree: u32,
+    /// Files whose `mod`, `use`, `#include` or relative `import` this file
+    /// resolves to. Only edges that resolve to a real file in the map are kept;
+    /// this is the outgoing side of the certain-dependency graph.
+    pub deps: Vec<Arc<RelPath>>,
     pub symbols: Vec<SymbolEntry>,
 }
 
@@ -291,6 +295,15 @@ pub const DEFAULT_DIGEST_SYMBOLS_PER_FILE: usize = 5;
 /// the 600–900 token range a digest may cost before an agent has asked for
 /// anything. The full map is ten times that (40k characters ≈ 10k tokens).
 pub const MAX_DIGEST_CHARS: usize = 3_600;
+/// Character budget for the L0 outline: a directory tree, three representative
+/// symbols per file and its resolved dependency edges (about 500 tokens).
+pub const MAX_OUTLINE_CHARS: usize = 2_000;
+/// Character budget for the L1 working set: full symbols for the files the
+/// agent is working on, their resolved dependency targets and diagnostics
+/// (about 2k tokens).
+pub const MAX_WORKING_SET_CHARS: usize = 8_000;
+/// How many symbols represent one file in the outline.
+pub const OUTLINE_SYMBOLS_PER_FILE: usize = 3;
 
 impl SymbolMap {
     pub fn is_empty(&self) -> bool {
@@ -364,6 +377,197 @@ impl SymbolMap {
         out.push_str(&body);
         if written < total {
             out.push_str(&omitted_note(total - written));
+        }
+        out
+    }
+
+    /// Renders the L0 outline: the directory tree, up to three representative
+    /// definitions per file, and the file's resolved dependency edges.
+    ///
+    /// This is the cheapest view an agent can ask for. Every row is bounded by
+    /// `max_chars`, but directories and their files are kept together as far as
+    /// the budget allows, so a cut does not leave a file without its tree.
+    pub fn to_outline(&self, max_chars: usize) -> String {
+        let edges: usize = self.files.iter().map(|file| file.deps.len()).sum();
+        let header = format!(
+            "## Outline\n\n{} files, {edges} dependency edges (budget {max_chars} chars).\n",
+            self.files.len()
+        );
+        let reserve = format!("… +{} more files\n", self.files.len())
+            .chars()
+            .count();
+        let budget = max_chars.saturating_sub(header.chars().count() + reserve);
+        let mut out = header;
+        let mut written = 0;
+        let mut used = 0;
+        for (line, is_file) in self.outline_rows() {
+            let cost = line.chars().count();
+            if used + cost > budget && written > 0 {
+                break;
+            }
+            used += cost;
+            out.push_str(&line);
+            if is_file {
+                written += 1;
+            }
+        }
+        let remaining = self.files.len().saturating_sub(written);
+        if remaining > 0 {
+            out.push_str(&format!("… +{remaining} more files\n"));
+        }
+        out
+    }
+
+    /// The outline's rows: `(line, is_file)`, with directory rows interleaved so
+    /// a renderer can count only the files it actually printed.
+    fn outline_rows(&self) -> Vec<(String, bool)> {
+        #[derive(Default)]
+        struct Directory<'a> {
+            children: BTreeMap<Arc<str>, Directory<'a>>,
+            files: Vec<&'a FileSymbols>,
+        }
+
+        let mut root = Directory::default();
+        for file in &self.files {
+            let displayed = file.rel.display(path::PathStyle::Unix);
+            let mut parts: Vec<&str> = displayed.split('/').collect();
+            // The last component is the file name; everything before it is a
+            // directory the outline has to show.
+            parts.pop();
+            let mut node = &mut root;
+            for part in parts {
+                node = node.children.entry(Arc::from(part)).or_default();
+            }
+            node.files.push(file);
+        }
+
+        fn walk(node: &Directory<'_>, depth: usize, rows: &mut Vec<(String, bool)>) {
+            let indent = "  ".repeat(depth);
+            for (name, child) in &node.children {
+                rows.push((format!("{indent}{name}/\n"), false));
+                walk(child, depth + 1, rows);
+            }
+            for file in &node.files {
+                let displayed = file.rel.display(path::PathStyle::Unix);
+                let name = displayed.rsplit('/').next().unwrap_or(&displayed);
+                let mut line = format!("{indent}{name}");
+                let representatives = digest_symbols(&file.symbols, OUTLINE_SYMBOLS_PER_FILE);
+                if representatives.is_empty() {
+                    line.push_str(" — parsed, but defines nothing");
+                } else {
+                    line.push_str(" — ");
+                    line.push_str(
+                        &representatives
+                            .into_iter()
+                            .map(|symbol| {
+                                format!("{} {} ({})", symbol.kind, symbol.name, symbol.row + 1)
+                            })
+                            .collect::<Vec<_>>()
+                            .join("、"),
+                    );
+                }
+                if !file.deps.is_empty() {
+                    let mut targets: Vec<String> = file
+                        .deps
+                        .iter()
+                        .map(|dep| dep.display(path::PathStyle::Unix).into_owned())
+                        .collect();
+                    targets.sort_unstable();
+                    let extra = targets.len().saturating_sub(OUTLINE_SYMBOLS_PER_FILE);
+                    targets.truncate(OUTLINE_SYMBOLS_PER_FILE);
+                    line.push_str(" → ");
+                    line.push_str(&targets.join(", "));
+                    if extra > 0 {
+                        line.push_str(&format!(" (+{extra} more)"));
+                    }
+                }
+                line.push('\n');
+                rows.push((line, true));
+            }
+        }
+
+        let mut rows = Vec::new();
+        walk(&root, 0, &mut rows);
+        rows
+    }
+
+    /// Renders the L1 working set: full symbols for the requested files, then
+    /// the definitions of the files their resolved imports point at.
+    ///
+    /// `paths` are project-relative; the IDE supplies the open and dirty buffers
+    /// when the agent has not passed an explicit list. Diagnostics are rendered
+    /// by the MCP server, which reads the diagnostics snapshot Rust writes for
+    /// the Problems panel.
+    pub fn to_working_set(&self, paths: &[String], max_chars: usize) -> String {
+        let mut chosen: Vec<&FileSymbols> = Vec::new();
+        let mut missing: Vec<String> = Vec::new();
+        for requested in paths {
+            let wanted = normalized_requested_path(requested);
+            if wanted.is_empty() {
+                continue;
+            }
+            if let Some(file) = self.files.iter().find(|file| {
+                let displayed = file.rel.display(path::PathStyle::Unix);
+                displayed.as_ref() == wanted
+                    || displayed.as_ref().ends_with(&format!("/{wanted}"))
+            }) {
+                if !chosen.iter().any(|chosen| chosen.rel == file.rel) {
+                    chosen.push(file);
+                }
+            } else if !missing.contains(&wanted) {
+                missing.push(wanted);
+            }
+        }
+        let explicit = chosen.len();
+        let dependency_targets: Vec<Arc<RelPath>> = chosen[..explicit]
+            .iter()
+            .flat_map(|file| file.deps.iter().cloned())
+            .collect();
+        for target in dependency_targets {
+            if chosen.iter().any(|chosen| chosen.rel == target) {
+                continue;
+            }
+            if let Some(file) = self.files.iter().find(|file| file.rel == target) {
+                chosen.push(file);
+            }
+        }
+        let dependencies = chosen.len().saturating_sub(explicit);
+        let header = format!(
+            "## Working set\n\n{explicit} files requested, {dependencies} dependency files \
+             included, {} not in the map (budget {max_chars} chars).\n",
+            missing.len()
+        );
+        let reserve = format!("… +{} more files\n", chosen.len() + missing.len())
+            .chars()
+            .count();
+        let framing = header.chars().count() + reserve;
+        let budget = max_chars.saturating_sub(framing);
+        let mut out = header;
+        let mut written = 0;
+        let mut used = 0;
+        for (index, file) in chosen.iter().enumerate() {
+            let block = working_set_file_block(file, index >= explicit);
+            let cost = block.chars().count();
+            if used + cost > budget && written > 0 {
+                break;
+            }
+            used += cost;
+            out.push_str(&block);
+            written += 1;
+        }
+        for path in &missing {
+            let line = format!("\n`{path}` is not in the repository map; call `symbols` for it.\n");
+            let cost = line.chars().count();
+            if used + cost > budget && written > 0 {
+                break;
+            }
+            used += cost;
+            out.push_str(&line);
+            written += 1;
+        }
+        let remaining = (chosen.len() + missing.len()).saturating_sub(written);
+        if remaining > 0 {
+            out.push_str(&format!("… +{remaining} more files\n"));
         }
         out
     }
@@ -680,6 +884,49 @@ fn digest_line(file: &FileSymbols, symbols_per_file: usize) -> String {
     line
 }
 
+/// Accepts both the project-relative paths the IDE writes and the `./`-prefixed
+/// spellings an agent copies out of a tool result.
+fn normalized_requested_path(path: &str) -> String {
+    path.trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_owned()
+}
+
+/// One file of the working set. Dependency files are named as such, so an agent
+/// can tell which definitions it asked for and which came from an import.
+fn working_set_file_block(file: &FileSymbols, dependency: bool) -> String {
+    let mut block = format!("\n`{}`", file.rel.display(path::PathStyle::Unix));
+    if dependency {
+        block.push_str(" (dependency)");
+    }
+    if file.symbols.is_empty() {
+        block.push_str(" — parsed, but defines nothing\n");
+        return block;
+    }
+    block.push('\n');
+    let visible: Vec<SymbolEntry> = file
+        .symbols
+        .iter()
+        .filter(|symbol| !symbol.local)
+        .cloned()
+        .collect();
+    let kept = visible.len().min(MAX_SYMBOLS_PER_FILE_IN_MARKDOWN);
+    // Locals were filtered above; the tree renderer must not filter again.
+    for line in symbol_tree_lines(&visible[..kept], true) {
+        block.push_str(&line);
+        block.push('\n');
+    }
+    if kept < visible.len() {
+        block.push_str(&format!(
+            "… +{} more symbols (call `symbols` for this file)\n",
+            visible.len() - kept
+        ));
+    }
+    block
+}
+
 /// The definitions a digest shows for one file.
 ///
 /// Locals bury the structure of a real C and C++ file, so they never appear
@@ -732,6 +979,11 @@ pub fn file_json(file: &FileSymbols) -> serde_json::Value {
         "in": file.in_degree,
         "out": file.out_degree,
         "deps": file.dep_in_degree,
+        "dep_paths": file
+            .deps
+            .iter()
+            .map(|dep| dep.display(path::PathStyle::Unix))
+            .collect::<Vec<_>>(),
         "symbols": file.symbols.iter().map(symbol_json).collect::<Vec<_>>(),
     })
 }
@@ -1344,6 +1596,7 @@ fn finish(mut parsed: Vec<ParsedFile>, mut stats: BuildStats) -> SymbolMap {
                 in_degree: file.in_degree,
                 out_degree: file.out_degree,
                 dep_in_degree: file.dep_in_degree,
+                deps: file.deps,
                 symbols: file.symbols,
             })
             .collect(),
@@ -1374,6 +1627,8 @@ struct ParsedFile {
     includes: Vec<String>,
     /// Distinct files whose import spec resolves to this one.
     dep_in_degree: u32,
+    /// Files this one's import specs resolve to, in path order.
+    deps: Vec<Arc<RelPath>>,
 }
 
 /// One file's parse as the cache document holds it.
@@ -1418,6 +1673,7 @@ impl CachedParse {
             family: self.family.as_str().into(),
             includes: self.includes.clone(),
             dep_in_degree: 0,
+            deps: Vec::new(),
         }
     }
 }
@@ -1482,6 +1738,7 @@ fn parse_file(source: &SourceFile, text: &str, language: &Arc<Language>) -> Opti
         family,
         includes,
         dep_in_degree: 0,
+        deps: Vec::new(),
     })
 }
 
@@ -2358,6 +2615,7 @@ fn resolve_dependencies(files: &mut [ParsedFile]) {
         .collect();
 
     let mut incoming: Vec<u32> = vec![0; files.len()];
+    let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); files.len()];
     for (index, file) in files.iter().enumerate() {
         let mut targets: HashSet<usize> = HashSet::new();
         for spec in &file.includes {
@@ -2367,12 +2625,19 @@ fn resolve_dependencies(files: &mut [ParsedFile]) {
                 targets.insert(target);
             }
         }
+        outgoing[index] = targets.iter().copied().collect();
+        outgoing[index].sort_unstable();
         for target in targets {
             incoming[target] += 1;
         }
     }
+    let dependencies: Vec<Vec<Arc<RelPath>>> = outgoing
+        .iter()
+        .map(|targets| targets.iter().map(|target| files[*target].rel.clone()).collect())
+        .collect();
     for (index, file) in files.iter_mut().enumerate() {
         file.dep_in_degree = incoming[index];
+        file.deps = dependencies[index].clone();
     }
 }
 
@@ -2743,6 +3008,7 @@ mod tests {
             in_degree: 0,
             out_degree: 0,
             dep_in_degree: 0,
+            deps: Vec::new(),
             symbols,
         }
     }
@@ -2761,6 +3027,7 @@ mod tests {
             mentions: mentions.iter().map(|name| Arc::from(*name)).collect(),
             family: "rust".into(),
             includes: Vec::new(),
+            deps: Vec::new(),
         }
     }
 
@@ -2974,6 +3241,21 @@ mod tests {
                 MAX_DIGEST_CHARS
             ),
             "digest differs"
+        );
+        assert_eq!(
+            cached.to_outline(MAX_OUTLINE_CHARS),
+            uncached.to_outline(MAX_OUTLINE_CHARS),
+            "outline differs"
+        );
+        let requested = vec![
+            "src/main.rs".to_owned(),
+            "src/store.rs".to_owned(),
+            "src/util.rs".to_owned(),
+        ];
+        assert_eq!(
+            cached.to_working_set(&requested, MAX_WORKING_SET_CHARS),
+            uncached.to_working_set(&requested, MAX_WORKING_SET_CHARS),
+            "working set differs"
         );
         let cached_snapshot = snapshot::to_json(cached, root, "2026-01-02T03:04:05Z");
         let uncached_snapshot = snapshot::to_json(uncached, root, "2026-01-02T03:04:05Z");
@@ -4557,6 +4839,23 @@ vector<int> bfs(int start) {
         assert_eq!(files[5].dep_in_degree, 1, "theme.ts is imported by app.tsx");
         // Missing files, external crates and bare crate names create nothing.
         assert_eq!(files[0].dep_in_degree, 0);
+
+        // The outgoing side is kept too: the outline and working-set renderers
+        // need the resolved targets, not just their incoming count.
+        let targets = |index: usize| {
+            files[index]
+                .deps
+                .iter()
+                .map(|dep| dep.display(path::PathStyle::Unix).into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            targets(0),
+            vec!["crates/a/src/store.rs", "crates/a/src/util.rs"]
+        );
+        assert_eq!(targets(1), vec!["crates/a/src/store/io.rs"]);
+        assert_eq!(targets(4), vec!["web/theme.ts"]);
+        assert!(targets(2).is_empty());
     }
 
     #[test]
@@ -4733,6 +5032,119 @@ vector<int> bfs(int start) {
             no_symbols.lines().any(|line| line == "`src/a.rs`"),
             "{no_symbols}"
         );
+    }
+
+    #[test]
+    fn outline_shows_directories_representatives_and_dependency_edges() {
+        let mut main = file_symbols(
+            "src/main.rs",
+            1.,
+            vec![
+                entry("main", "function", 1),
+                entry("run", "function", 4),
+                entry("Config", "struct", 6),
+                entry("helper", "function", 9),
+            ],
+        );
+        main.deps = vec![
+            test_rel("src/lib.rs"),
+            test_rel("src/a.rs"),
+            test_rel("src/b.rs"),
+            test_rel("src/c.rs"),
+        ];
+        let map = SymbolMap {
+            files: vec![
+                main,
+                file_symbols("src/lib.rs", 0.5, vec![entry("library", "function", 2)]),
+                file_symbols("tests/it.rs", 0.1, Vec::new()),
+            ],
+            stats: BuildStats::default(),
+        };
+
+        let outline = map.to_outline(MAX_OUTLINE_CHARS);
+        assert!(outline.starts_with("## Outline\n"), "{outline}");
+        assert!(outline.contains("3 files, 4 dependency edges"), "{outline}");
+        assert!(outline.contains("src/\n"), "{outline}");
+        assert!(outline.contains("tests/\n"), "{outline}");
+        assert!(
+            outline.contains("main.rs — function main (2)、function run (5)、struct Config (7)"),
+            "{outline}"
+        );
+        // A fourth symbol and a fourth dependency are summarized, not printed.
+        assert!(!outline.contains("helper"), "{outline}");
+        assert!(outline.contains("(+1 more)"), "{outline}");
+        assert!(outline.contains("→ src/a.rs, src/b.rs, src/c.rs"), "{outline}");
+        assert!(outline.contains("it.rs — parsed, but defines nothing"), "{outline}");
+    }
+
+    #[test]
+    fn outline_stays_within_budget_and_counts_the_rest() {
+        let map = SymbolMap {
+            files: (0..30)
+                .map(|index| {
+                    file_symbols(
+                        &format!("src/file{index:02}.rs"),
+                        (30 - index) as f32,
+                        vec![entry(&format!("item{index}"), "function", 0)],
+                    )
+                })
+                .collect(),
+            stats: BuildStats::default(),
+        };
+        let outline = map.to_outline(400);
+        assert!(outline.chars().count() <= 400, "{outline}");
+        assert!(outline.contains("… +"), "{outline}");
+        assert!(!outline.contains("src/file29.rs"), "{outline}");
+    }
+
+    #[test]
+    fn working_set_includes_requested_files_their_dependencies_and_missing_paths() {
+        let mut main = file_symbols("src/main.rs", 1., vec![entry("main", "function", 1)]);
+        main.deps = vec![test_rel("src/lib.rs")];
+        let map = SymbolMap {
+            files: vec![
+                main,
+                file_symbols(
+                    "src/lib.rs",
+                    0.5,
+                    vec![entry("library", "function", 2), entry("Helper", "struct", 5)],
+                ),
+                file_symbols("src/unrelated.rs", 0.1, vec![entry("unused", "function", 0)]),
+            ],
+            stats: BuildStats::default(),
+        };
+
+        let working_set = map.to_working_set(
+            &["./src/main.rs".to_owned(), "src/missing.rs".to_owned()],
+            MAX_WORKING_SET_CHARS,
+        );
+        assert!(working_set.starts_with("## Working set\n"), "{working_set}");
+        assert!(
+            working_set.contains("1 files requested, 1 dependency files included, 1 not in the map"),
+            "{working_set}"
+        );
+        assert!(working_set.contains("`src/main.rs`\n"), "{working_set}");
+        assert!(working_set.contains("`src/lib.rs` (dependency)"), "{working_set}");
+        assert!(working_set.contains("struct Helper (line 6)"), "{working_set}");
+        assert!(working_set.contains("`src/missing.rs` is not in the repository map"), "{working_set}");
+        assert!(!working_set.contains("unused"), "{working_set}");
+    }
+
+    #[test]
+    fn working_set_labels_parsed_files_without_definitions_and_stays_within_budget() {
+        let map = SymbolMap {
+            files: vec![
+                file_symbols("src/empty.rs", 1., Vec::new()),
+                file_symbols("src/a.rs", 0.5, vec![entry("a", "function", 0)]),
+            ],
+            stats: BuildStats::default(),
+        };
+        let working_set = map.to_working_set(&["src/empty.rs".to_owned()], 300);
+        assert!(
+            working_set.contains("`src/empty.rs` — parsed, but defines nothing"),
+            "{working_set}"
+        );
+        assert!(working_set.chars().count() <= 300, "{working_set}");
     }
 
     #[test]
