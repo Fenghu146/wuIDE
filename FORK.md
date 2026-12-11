@@ -26,6 +26,7 @@
 - Pi 额外准备私有 `$HOME`（`pi-home/.pi/...`），并在每次启动时从用户已有的 `~/.pi/agent` 镜像 `auth.json` / `models.json` / `models-store.json` 与去掉 `packages`、`enabledModels` 的 `settings.json`——保留模型与凭据，不装载需要 `npm` 的全局扩展。cc-switch 切换配置后写的就是 `~/.pi/agent`，所以下一次对话就会用上新供应商/模型，不需要清空隔离目录。
 - 真实的 `~/.gitconfig` 会在 Pi 私有 `$HOME` 里留一份副本（`HOME` 已被隔离，git 看不到外面的那份）。副本带账本（`~/.gitconfig.wu-mirror` 记下真实文件摘要、副本摘要，以及副本是否被标记为沙盒自有）：只有副本仍是上次镜像写入的内容时才会刷新。Pi 在会话里执行 `git config --global` 改过的副本不会被下次启动覆盖，真实 `~/.gitconfig` 的变化仍会在副本未被改动时同步进来；想让它重新跟随真实配置，删掉 `pi-home/.gitconfig` 即可（被跳过的镜像会在日志里留一条说明）。升级前就存在、还没有账本的旧副本按修改时间判断：比真实配置新说明是沙盒里改过的，保留并记为沙盒自有（此后即使真实配置变化也不再覆盖）；更旧或时间相同说明只是镜像过时了，刷新。账本损坏或不可读时按同样规则保守保留，并在日志里说明。
 - 私有 `$HOME` 也会把从 `$HOME` 推导安装位置的工具带进沙盒：`go install` 的默认 `GOPATH` 变成 `pi-home/go`、二进制落在 `pi-home/go/bin`，不是系统 GOPATH；其他以 `$HOME` 为基址的编译工具同理。IDE 启动的 gopls 走系统环境，且安装时显式设置 `GOBIN`（`crates/languages/src/go.rs`），与这个沙盒路径互不影响。智能体如果要给用户装可长期使用的工具，应显式指定目标目录（如 `GOBIN`）或在结果里说明装到了沙盒里，避免用户之后在系统 PATH 里找不到；只在本次会话里用的工具装在沙盒里没有问题。
+- Windows 上 `USERPROFILE` 同样被重定向到 `pi-home`（`APPDATA` / `LOCALAPPDATA` 未改）。`winget install` 的便携包按 `%USERPROFILE%\AppData\Local\Microsoft\WinGet` 解析，因此会装进 `pi-home\AppData\Local\Microsoft\WinGet\{Packages,Links}`，这份副本不在用户 PATH 上，和用户真实的 WinGet 目录互不可见。内置 Pi 的会话提示（`APPEND_SYSTEM.md`）会告知这一点，并要求它在装用户要长期使用的工具时显式给 `--location`（指向沙盒外）或说明落点；不会再把「winget 报成功」当成全局可用。需要真正的全局安装时，请在普通终端里运行 winget。
 
 ## 4. 图标
 

@@ -52,7 +52,7 @@ const PI_THINKING_CONFIG_ID: &str = "thought_level";
 
 // Bump when the addendum text changes, so a file written by an older build is
 // recognizable. Pi reads it from the agent directory on every start.
-const PI_ADDENDUM_VERSION: u32 = 5;
+const PI_ADDENDUM_VERSION: u32 = 6;
 
 const GIT_IDENTITY_VARIABLES: [&str; 4] = [
     "GIT_AUTHOR_NAME",
@@ -657,6 +657,14 @@ time it starts you.
   using, set the destination explicitly (for example `GOBIN`) or tell them where
   it landed, or they will not find it on their normal PATH. The IDE's gopls uses
   the system environment and its own `GOBIN`, so it is unaffected.
+- On Windows, `USERPROFILE` is also redirected to the same sandbox. `winget
+  install` resolves portable packages under `%USERPROFILE%/AppData/Local/Microsoft/WinGet`,
+  so they land under `pi-home/AppData/Local/Microsoft/WinGet` and are NOT on the
+  user's normal PATH; a real terminal
+  will not find those binaries. For a portable tool the user wants to keep, pass
+  an explicit `--location` outside the sandbox, or tell them where it landed and
+  that they must add it to PATH themselves. Do not claim a winget install is
+  globally available just because it reported success.
 - Reply in the language the user writes in.
 "#
     )
@@ -2597,6 +2605,8 @@ mod tests {
             "`repo_map`",
             "`diagnostics`",
             "`GOPATH=$HOME/go`",
+            "winget",
+            "`--location`",
             "Reply in the language the user writes in",
         ] {
             assert!(text.contains(needle), "addendum lost {needle:?}");
