@@ -1,6 +1,6 @@
-# Wu 私人分叉：改动说明
+# WuIDE 分叉：改动说明
 
-本仓库是 [dstrml/wu](https://github.com/dstrml/wu) 的私人分叉，目标是让这个内存友好的原生编辑器用起来更顺手。以下是相对上游的全部改动。
+本仓库是 [dstrml/wu](https://github.com/dstrml/wu) 的分叉，目标是让这个内存友好的原生编辑器用起来更顺手。仓库保持 public，因为自动更新要匿名读取 GitHub release 元数据。以下是相对上游的全部改动。
 
 ## 1. 新增两个内置智能体：DeepSeek 与 Pi
 

@@ -31,8 +31,13 @@ const ACP_PROTOCOL_VERSION: i64 = 1;
 // credentials and answers every prompt with an empty message. Seed a provider
 // that actually resolves — the local model gateway this build talks to — and
 // point the default at it unless the configured provider is one we can reach.
+// The gateway is one specific local setup, not something every install has,
+// so it is only seeded when something is actually listening there; otherwise
+// the user's config is left untouched instead of being silently rewritten to
+// point at a dead endpoint.
 const LOCAL_PROVIDER_ID: &str = "magpie";
 const LOCAL_PROVIDER_BASE_URL: &str = "http://127.0.0.1:3425/v1";
+const LOCAL_PROVIDER_ADDR: &str = "127.0.0.1:3425";
 const LOCAL_PROVIDER_API_KEY: &str = "magpie";
 const PI_DEFAULT_MODEL: &str = "auto/deepseek-v4.1-flash";
 
@@ -1243,7 +1248,23 @@ fn forget_mirror(copy: &Path) -> std::io::Result<()> {
 /// `models.json` is mirrored from cc-switch, so normally a reachable provider
 /// is already present; only when none carries a credential do we inject the
 /// built-in gateway as a last resort.
+fn local_gateway_reachable() -> bool {
+    LOCAL_PROVIDER_ADDR
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|addr| {
+            std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+        })
+}
+
 fn ensure_local_pi_provider(agent_dir: &Path, settings_path: &Path) -> std::io::Result<()> {
+    ensure_local_pi_provider_with(agent_dir, settings_path, local_gateway_reachable())
+}
+
+fn ensure_local_pi_provider_with(
+    agent_dir: &Path,
+    settings_path: &Path,
+    gateway_reachable: bool,
+) -> std::io::Result<()> {
     let models_path = agent_dir.join("models.json");
     let mut models = std::fs::read_to_string(&models_path)
         .ok()
@@ -1285,6 +1306,13 @@ fn ensure_local_pi_provider(agent_dir: &Path, settings_path: &Path) -> std::io::
     }
 
     if chosen.is_none() {
+        if !gateway_reachable {
+            log::warn!(
+                "Pi has no provider with credentials and no local gateway is \
+                 listening at {LOCAL_PROVIDER_ADDR}; leaving Pi config untouched"
+            );
+            return Ok(());
+        }
         if let Some(providers) = models.get_mut("providers").and_then(Value::as_object_mut) {
             providers.insert(LOCAL_PROVIDER_ID.to_owned(), local_provider_entry());
         }
@@ -2833,6 +2861,41 @@ mod tests {
         assert_eq!(settings["defaultModel"], "auto/deepseek-v4.1-flash");
         assert!(settings.get("packages").is_none());
         assert!(settings.get("enabledModels").is_none());
+    }
+
+    #[test]
+    fn unreachable_local_gateway_is_not_seeded_into_pi_config() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let settings_path = dir.path().join("settings.json");
+        ensure_local_pi_provider_with(dir.path(), &settings_path, false)
+            .expect("unreachable gateway is not an error");
+        assert!(
+            !dir.path().join("models.json").exists(),
+            "no provider is written when the gateway is not there"
+        );
+        assert!(
+            !settings_path.exists(),
+            "settings are left untouched when the gateway is not there"
+        );
+    }
+
+    #[test]
+    fn reachable_local_gateway_is_seeded_as_last_resort() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let settings_path = dir.path().join("settings.json");
+        ensure_local_pi_provider_with(dir.path(), &settings_path, true)
+            .expect("seeding the local gateway");
+        let models: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("models.json")).expect("models written"),
+        )
+        .expect("models parse");
+        assert!(models["providers"][LOCAL_PROVIDER_ID].is_object());
+        let settings: Value = serde_json::from_str(
+            &std::fs::read_to_string(&settings_path).expect("settings written"),
+        )
+        .expect("settings parse");
+        assert_eq!(settings["defaultProvider"], LOCAL_PROVIDER_ID);
+        assert_eq!(settings["defaultModel"], PI_DEFAULT_MODEL);
     }
 
     #[test]
