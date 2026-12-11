@@ -11,11 +11,27 @@ All notable user-facing changes to Wu are listed here, newest first.
 **Experience**
 
 - A session row hands its trailing slot back to the title: a compact row is 22px wider, and an expanded row shows its status label again
+- A session timeline rail shows turns, tool calls and compactions as distinct markers, with per-turn token usage and a snapshot-now action (#29)
+- One prompt can be fanned out to several agents and their answers compared side by side in one session, with per-column token counts (#30)
+- Slash commands advertised by an agent over ACP are now discoverable in the composer (#27)
+- A Problems entry can be handed to an agent in one click with its file, line and repository-map symbols (#28)
+- New projects get a guided AGENTS.md wizard that drafts structure, detects the build system and verifies the result (#31)
+- The repository map offers outline and working-set levels beside the full map, with open and dirty files supplied by the IDE (#10)
+- Compaction is now a first-class feature: selectable levels with fractional thresholds, bounded snapshots, a manual “Compact now…” command with IDE context, and a context analytics card (#6)
+- macOS first-launch guidance explains quarantine and names the real `IDE.app` bundle (#19)
+- A warning appears once on macOS when Low Power Mode is active (#25)
+- The DeepSeek API key can be set in the app, and the sandbox HOME/tool-install behaviour is documented (#32)
 
 **Fixes**
 
 - `repo_map` and `symbols` now open with how old the snapshot is, and name the panel to refresh when it is old enough for the line numbers to be wrong (#17)
 - The isolated home keeps the Git config edits the agent makes there: `git config --global` inside a session is no longer undone by the next launch, while a change made to the real `~/.gitconfig` still reaches the sandbox (#22)
+- Data and document files no longer appear as code symbols, and C/C++ symbol extraction handles overloads and declarators correctly (#26)
+- Pi agents can search the working tree through an MCP tool, and the tool is advertised in their prompt (#7)
+- Sandboxed agent build caches get a safe cleanup action (#23)
+- A PR checks workflow runs clippy, tests and translations, with an advisory memory/startup regression gate (#20)
+- Bundled runtimes can be fetched from a SHA-256 manifest at build time, with the path proven in CI (#12)
+- The repository carries a canonical LICENSE, generated third-party notices and a documented naming rule (#18)
 
 ## 1.5.1 - 2026-11-27
 
