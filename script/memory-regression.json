@@ -1,0 +1,44 @@
+{
+  "fixture": {
+    "repository": "..",
+    "ref": "c0cf179d92d79a2f5e49cde52fe311c776642da9",
+    "files": [
+      "crates/rope/src/rope.rs",
+      "crates/editor/src/editor.rs",
+      "crates/workspace/src/workspace.rs",
+      "crates/languages/src/lib.rs"
+    ],
+    "large_file": {
+      "path": "benchmark-large.log",
+      "lines": 200000,
+      "template": "2026-09-19T00:00:00Z INFO request={number:06d} method=GET route=/api/projects status=200 duration_ms=12 benchmark_record"
+    }
+  },
+  "operations": [
+    {
+      "name": "open",
+      "kind": "open",
+      "target": "crates/rope/src/rope.rs"
+    },
+    {
+      "name": "search",
+      "kind": "search",
+      "query": "pub struct Rope"
+    },
+    {
+      "name": "scroll",
+      "kind": "scroll",
+      "target": "crates/editor/src/editor.rs"
+    },
+    {
+      "name": "large_file",
+      "kind": "large_file",
+      "target": "benchmark-large.log",
+      "query": "request=123456"
+    }
+  ],
+  "thresholds": {
+    "peak_rss_mib": 900,
+    "cold_start_s": 8
+  }
+}

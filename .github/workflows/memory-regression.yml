@@ -1,0 +1,65 @@
+name: memory-regression
+
+# Advisory only. A release-fast build plus repeated GUI launches is too slow
+# and too noisy for every pull request, so this runs on demand and weekly.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '31 5 * * 1'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  WU_AGENT_BIN_DIR: ${{ github.workspace }}\crates\wu\resources\agents
+
+jobs:
+  advisory:
+    name: Advisory peak RSS and cold start
+    runs-on: windows-2022
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # memory-regression.json pins a fixture commit to export with git archive.
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - name: Use the stable release channel
+        run: echo stable > crates/wu/RELEASE_CHANNEL
+        shell: bash
+
+      - name: Build the editor
+        shell: pwsh
+        run: |
+          cargo build --profile release-fast -p wu --bin IDE
+          $binary = (Resolve-Path target/release-fast/IDE.exe).Path
+          Add-Content -Path $env:GITHUB_ENV -Value "WU_BIN=$binary"
+
+      - name: Validate the fixed fixture and operation sequence
+        run: python script/startup-benchmark-windows.py --config script/memory-regression.json --dry-run
+
+      - name: Measure peak RSS and cold start
+        # Threshold breaches are ::warning:: annotations; a broken GUI run must
+        # not turn an advisory regression into a required check either.
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          python script/startup-benchmark-windows.py `
+            --binary $env:WU_BIN `
+            --config script/memory-regression.json `
+            --runs 3 `
+            --output "$env:RUNNER_TEMP/memory-regression.json" `
+            --summary $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload the raw report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: memory-regression
+          path: ${{ runner.temp }}/memory-regression.json
+          if-no-files-found: warn
