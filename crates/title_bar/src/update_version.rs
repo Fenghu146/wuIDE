@@ -120,7 +120,7 @@ impl Render for UpdateVersion {
                 let release_url = release_url.clone();
                 let has_metadata = Self::has_release_metadata(digest.as_deref(), release_url.as_deref());
                 let disclaimer = t!(
-                    "GitHub computes this digest from the release asset it hosts. It confirms your download matches that file, but it cannot prove the publisher is a trusted developer or that the release came from them."
+                    "GitHub computes this digest from the release asset it hosts. It confirms your download matches that file. A verified signed manifest additionally proves who built the release; when one is absent or cannot be verified, publisher identity is not proven."
                 );
                 let tooltip = Tooltip::element(move |_, _| {
                     v_flex()
