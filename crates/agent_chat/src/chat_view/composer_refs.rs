@@ -1069,6 +1069,7 @@ mod tests {
                     in_degree: 1,
                     out_degree: 1,
                     dep_in_degree: 0,
+                    deps: Vec::new(),
                     symbols: vec![SymbolEntry {
                         name: format!("item{index}").into(),
                         kind: "function".into(),
