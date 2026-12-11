@@ -203,7 +203,7 @@ fn show_update_available(
     let release_url = release_url.map(SharedString::from);
     let has_metadata = digest_metadata.is_some() || release_url.is_some();
     let disclaimer = t!(
-        "GitHub computes this digest from the release asset it hosts. It confirms your download matches that file, but it cannot prove the publisher is a trusted developer or that the release came from them."
+        "GitHub computes this digest from the release asset it hosts. It confirms your download matches that file. A verified signed manifest additionally proves who built the release; when one is absent or cannot be verified, publisher identity is not proven."
     );
 
     show_app_notification(

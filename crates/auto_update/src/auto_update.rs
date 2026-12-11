@@ -34,6 +34,10 @@ use std::{
 use util::command::new_command;
 use workspace::Workspace;
 
+mod update_manifest;
+
+use update_manifest::{SignedUpdateManifest, UPDATE_MANIFEST_ASSET_NAME, verify_manifest};
+
 const SHOULD_SHOW_UPDATE_NOTIFICATION_KEY: &str = "auto-updater-should-show-updated-notification";
 /// The version the user chose to skip. It stays quiet until a higher one ships.
 const SKIPPED_VERSION_KEY: &str = "auto-updater-skipped-version";
@@ -54,6 +58,9 @@ const POLL_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 /// pending forever and every later check is ignored until the app restarts.
 const RELEASE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const REMOTE_SERVER_CACHE_LIMIT: usize = 5;
+/// A manifest is a small JSON document. Reading more than this would turn a
+/// hostile release asset into an unbounded allocation before verification.
+const MAX_UPDATE_MANIFEST_BYTES: usize = 64 * 1024;
 /// Cross-process guard so that two running instances (for example with
 /// different `--user-data-dir`s) never download or install an update at the
 /// same time. The OS releases the lock when the process exits, however it exits.
@@ -294,6 +301,33 @@ fn normalize_release_digest(digest: Option<String>) -> Option<String> {
             .map(str::to_owned)
             .unwrap_or(digest)
     })
+}
+
+async fn fetch_signed_update_manifest(
+    url: &str,
+    http_client: &HttpClientWithUrl,
+) -> Result<SignedUpdateManifest> {
+    let mut response = http_client.get(url, Default::default(), true).await?;
+    anyhow::ensure!(
+        response.status().is_success(),
+        "failed to fetch update manifest: {:?}",
+        response.status()
+    );
+
+    let mut body = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let bytes_read = response.body_mut().read(&mut buffer).await?;
+        if bytes_read == 0 {
+            break;
+        }
+        body.extend_from_slice(&buffer[..bytes_read]);
+        anyhow::ensure!(
+            body.len() <= MAX_UPDATE_MANIFEST_BYTES,
+            "update manifest exceeds the {MAX_UPDATE_MANIFEST_BYTES} byte limit"
+        );
+    }
+    SignedUpdateManifest::parse(&body)
 }
 
 fn announcement_metadata(release: &GitHubRelease) -> (Option<String>, Option<String>) {
@@ -855,7 +889,8 @@ impl AutoUpdater {
         cx: &mut AsyncApp,
     ) -> Result<ReleaseAsset> {
         let release = Self::fetch_release(this, version, cx).await?;
-        Self::release_asset(release, asset, os, arch)
+        let http_client = this.read_with(cx, |this, _| this.client.http_client());
+        Self::verified_release_asset(&release, asset, os, arch, http_client.as_ref()).await
     }
 
     async fn fetch_release(
@@ -899,15 +934,15 @@ impl AutoUpdater {
     }
 
     fn release_asset(
-        release: GitHubRelease,
+        release: &GitHubRelease,
         asset: &str,
         os: &str,
         arch: &str,
     ) -> Result<ReleaseAsset> {
         let asset_name = github_asset_name(asset, os, arch)?;
-        let asset = release
+        let release_asset = release
             .assets
-            .into_iter()
+            .iter()
             .find(|release_asset| release_asset.name == asset_name)
             .with_context(|| {
                 format!(
@@ -918,9 +953,59 @@ impl AutoUpdater {
 
         Ok(ReleaseAsset {
             version: Self::tag_version(&release.tag_name).to_string(),
-            url: asset.browser_download_url,
-            digest: normalize_release_digest(asset.digest),
+            url: release_asset.browser_download_url.clone(),
+            digest: normalize_release_digest(release_asset.digest.clone()),
         })
+    }
+
+    /// Authenticates the release manifest before the caller is allowed to
+    /// download anything. A signed manifest becomes the source of the asset
+    /// digest; the digest check on the downloaded bytes still runs afterwards.
+    async fn verified_release_asset(
+        release: &GitHubRelease,
+        asset: &str,
+        os: &str,
+        arch: &str,
+        http_client: &HttpClientWithUrl,
+    ) -> Result<ReleaseAsset> {
+        let asset_name = github_asset_name(asset, os, arch)?;
+        let mut result = Self::release_asset(release, asset, os, arch)?;
+
+        let Some(manifest_asset) = release
+            .assets
+            .iter()
+            .find(|release_asset| release_asset.name == UPDATE_MANIFEST_ASSET_NAME)
+        else {
+            log::warn!(
+                "release {} has no signed update manifest; publisher identity is not proven",
+                release.tag_name
+            );
+            return Ok(result);
+        };
+
+        let signed_manifest =
+            fetch_signed_update_manifest(&manifest_asset.browser_download_url, http_client).await?;
+        verify_manifest(&signed_manifest, &result.version)?;
+
+        let signed_digest = signed_manifest
+            .manifest
+            .digests
+            .get(&asset_name)
+            .with_context(|| format!("signed update manifest has no digest for {asset_name}"))?;
+        let signed_digest = normalize_release_digest(Some(signed_digest.clone()))
+            .context("signed update manifest has an empty asset digest")?;
+        anyhow::ensure!(
+            signed_digest.len() == 64 && signed_digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "signed update manifest digest for {asset_name} is not a SHA-256 hex string"
+        );
+        if let Some(github_digest) = result.digest.as_deref() {
+            anyhow::ensure!(
+                github_digest.eq_ignore_ascii_case(&signed_digest),
+                "GitHub digest and signed update manifest disagree for {asset_name}"
+            );
+        }
+        result.digest = Some(signed_digest);
+        Ok(result)
     }
 
     fn tag_version(tag_name: &str) -> &str {
@@ -977,6 +1062,9 @@ impl AutoUpdater {
         // An automatic check only announces the release: replacing the running
         // app stays the user's call. A manual check means they already asked
         // for it, so it goes all the way.
+        let fetched_release_data =
+            Self::verified_release_asset(&release, "zed", OS, ARCH, client.as_ref()).await?;
+
         if !check_type.is_manual() {
             let status = if Self::is_version_skipped(&newer_version, cx).await {
                 log::info!("Auto Update: {newer_version} was skipped, not announcing it");
@@ -987,7 +1075,12 @@ impl AutoUpdater {
                 }
             } else {
                 log::info!("Auto Update: announcing {newer_version}");
-                let (digest, release_url) = announcement_metadata(&release);
+                let (github_digest, release_url) = announcement_metadata(&release);
+                let digest = fetched_release_data
+                    .digest
+                    .as_ref()
+                    .map(|digest| format!("sha256:{digest}"))
+                    .or(github_digest);
                 AutoUpdateStatus::Available {
                     version: newer_version,
                     digest,
@@ -1000,8 +1093,6 @@ impl AutoUpdater {
             });
             return Ok(());
         }
-
-        let fetched_release_data = Self::release_asset(release, "zed", OS, ARCH)?;
 
         this.update(cx, |this, cx| {
             this.status = AutoUpdateStatus::Downloading {
@@ -1651,6 +1742,11 @@ mod tests {
     };
     use tempfile::tempdir;
 
+    use super::update_manifest::{
+        DEVELOPMENT_DIGEST, DEVELOPMENT_OTHER_VERSION_MANIFEST_JSON,
+        DEVELOPMENT_VALID_MANIFEST_JSON,
+    };
+
     #[ctor::ctor(unsafe)]
     fn init_logger() {
         zlog::init_test();
@@ -2001,6 +2097,131 @@ mod tests {
         );
         assert_eq!(digest_preview("0123456789abcdef"), "sha256:0123456789ab…");
         assert_eq!(digest_preview("sha256:abc123"), "sha256:abc123");
+    }
+
+    fn release_with_manifest(asset_name: &str) -> Result<GitHubRelease> {
+        serde_json::from_value(serde_json::json!({
+            "tag_name": "v1.2.3",
+            "html_url": "https://test.example/releases/tag/v1.2.3",
+            "assets": [
+                {
+                    "name": asset_name,
+                    "browser_download_url": "https://test.example/download",
+                    "digest": format!("sha256:{DEVELOPMENT_DIGEST}"),
+                },
+                {
+                    "name": UPDATE_MANIFEST_ASSET_NAME,
+                    "browser_download_url": "https://test.example/manifest",
+                },
+            ],
+        }))
+        .context("building a release with a manifest")
+    }
+
+    #[gpui::test]
+    async fn test_signed_manifest_supplies_the_verified_digest(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+        let result: Result<()> = async {
+            let asset_name = github_asset_name("zed", OS, ARCH)?;
+            let release = release_with_manifest(&asset_name)?;
+            let http_client = FakeHttpClient::create(|request| async move {
+                match request.uri().path() {
+                    "/manifest" => Ok(Response::builder()
+                        .status(200)
+                        .body(DEVELOPMENT_VALID_MANIFEST_JSON.into())?),
+                    "/download" => Ok(Response::builder()
+                        .status(200)
+                        .body("<fake-zed-update>".into())?),
+                    _ => Ok(Response::builder().status(404).body("".into())?),
+                }
+            });
+
+            let asset = AutoUpdater::verified_release_asset(
+                &release,
+                "zed",
+                OS,
+                ARCH,
+                http_client.as_ref(),
+            )
+            .await?;
+            assert_eq!(asset.digest.as_deref(), Some(DEVELOPMENT_DIGEST));
+
+            let temp_dir = tempdir()?;
+            let target_path = temp_dir.path().join("download");
+            download_release(&target_path, asset, http_client, |_| {}).await?;
+            assert_eq!(std::fs::read_to_string(&target_path)?, "<fake-zed-update>");
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            panic!("signed manifest test failed: {error:#}");
+        }
+    }
+
+    #[gpui::test]
+    async fn test_untrusted_manifests_stop_before_the_asset_download(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+        let result: Result<()> = async {
+            let asset_name = github_asset_name("zed", OS, ARCH)?;
+            let release = release_with_manifest(&asset_name)?;
+
+            let tampered_digest =
+                DEVELOPMENT_VALID_MANIFEST_JSON.replace(DEVELOPMENT_DIGEST, &"0".repeat(64));
+            let mut unsigned: serde_json::Value =
+                serde_json::from_str(DEVELOPMENT_VALID_MANIFEST_JSON)?;
+            match unsigned
+                .as_object_mut()
+                .and_then(|object| object.remove("signature"))
+            {
+                Some(signature) => assert!(!signature.as_str().unwrap_or_default().is_empty()),
+                None => anyhow::bail!("test vector has no signature field"),
+            }
+
+            for manifest in [
+                tampered_digest,
+                unsigned.to_string(),
+                DEVELOPMENT_OTHER_VERSION_MANIFEST_JSON.to_string(),
+            ] {
+                let asset_requested = Arc::new(AtomicBool::new(false));
+                let http_client = {
+                    let asset_requested = Arc::clone(&asset_requested);
+                    FakeHttpClient::create(move |request| {
+                        let asset_requested = Arc::clone(&asset_requested);
+                        let manifest = manifest.clone();
+                        async move {
+                            match request.uri().path() {
+                                "/manifest" => Ok(Response::builder()
+                                    .status(200)
+                                    .body(manifest.into())?),
+                                "/download" => {
+                                    asset_requested.store(true, atomic::Ordering::SeqCst);
+                                    Ok(Response::builder()
+                                        .status(200)
+                                        .body("<fake-zed-update>".into())?)
+                                }
+                                _ => Ok(Response::builder().status(404).body("".into())?),
+                            }
+                        }
+                    })
+                };
+
+                assert!(AutoUpdater::verified_release_asset(
+                    &release,
+                    "zed",
+                    OS,
+                    ARCH,
+                    http_client.as_ref()
+                )
+                .await
+                .is_err());
+                assert!(!asset_requested.load(atomic::Ordering::SeqCst));
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            panic!("untrusted manifest test failed: {error:#}");
+        }
     }
 
     #[test]

@@ -109,7 +109,8 @@
 - **DeepSeek** 的 API 密钥可在「设置 → 智能体」里填入（`agent_chat.deepseek_api_key`）；也继续支持 `DEEPSEEK_API_KEY` 环境变量与 `dsh-acp --api-key` 命令行参数。优先级为设置值 > 环境变量 > 命令行参数；新对话菜单会在缺少密钥时标注 DeepSeek 未就绪。
 - 若本机没有 Pi 配置，首次启动无法导入模型/凭据，需要在终端执行一次 `pi` 登录/配置，或用 cc-switch 写入一份。首次导入之后沙盒副本就是唯一来源：cc-switch 的后续切换不会自动生效，需要在「设置 → 智能体」点「从全局配置重新同步 Pi」手动拉取。
 - Pi 的隔离 `$HOME`（`Wu/agents/pi-home`）里存着 API 凭据和完整会话记录，现在目录是 `0700`、文件是 `0600`（`acp.rs` 的 `restrict_to_owner`）。在修复之前它跟 umask 走，默认是 `0755`/`0644`，同机其他用户可读。
-- **自动更新只校验完整性，不校验身份**：客户端比对的是 GitHub 为资产发布的 SHA-256 digest，能发现传输损坏，但不能证明文件是谁构建的。任何能向本仓库发 release 的人（token 泄露、CI 被投毒）都能把代码推到所有安装上。
+- **自动更新的信任边界（当前发行版仍未签名；本分支只提供基础设施）**：客户端仍比对 GitHub 为资产发布的 SHA-256 摘要，它只能证明下载的文件与 GitHub 上的发行包逐字节一致（完整性），不能证明是谁构建或上传的（发布者身份）。任何能向本仓库发 release 的人（token 泄露、CI 被投毒）仍能把代码推到所有安装上。`crates/auto_update/src/update_manifest.rs` 增加了可签名的 `update-manifest.json`：含清单格式版本、发布版本、按资产名索引的 SHA-256 摘要与可选发布页 URL；Ed25519 签名字节是清单 JSON 的十六进制编码（`digests` 用有序映射、字段顺序固定，保证签名字节稳定）。客户端在下载任何资产之前先取清单，验证签名、格式版本、清单版本与发布 tag 一致、目标资产有摘要；若 GitHub 也公布了摘要，两者必须一致。任一步失败就拒绝安装。下载后仍按原有逻辑再次计算 SHA-256，与来自已验证清单的摘要比对。
+- **密钥生成、丢失与轮换**：私钥只能在维护者离线机器上生成并保管，绝不进入仓库或 CI；CI/发行只需在编译客户端时用 `WU_UPDATE_PUBLIC_KEY` 环境变量注入 32 字节公钥 hex，清单随发行包发布，不需要私钥。示例：`openssl genpkey -algorithm ed25519 -out update-signing.key` 生成密钥；`openssl pkey -in update-signing.key -pubout -outform DER | tail -c 32 | xxd -p -c 32` 导出公钥 hex；离线用 `openssl pkeyutl -sign -inkey update-signing.key -rawin -in manifest.json -out manifest.sig` 签名，再把签名字节转成 hex 填进清单的 `signature` 字段。未注入公钥时客户端拒绝所有清单（fail closed）；当前 CI 尚无签名步骤，所以**已发行的版本没有签名**，自动更新仍走 GitHub 摘要回退路径，发布者身份未被证明。单元测试里的一次性开发公钥和静态签名向量只用于测试，私钥不入仓库。私钥丢失后无法用旧公钥为新版本签发清单：需要生成新密钥、把新公钥编进新客户端、用新私钥重新签发清单，并在发行说明标注切换版本；仍运行旧客户端的用户只信任旧公钥，要继续更新必须保留旧私钥或用旧密钥签发一份指向新密钥的过渡清单。让 CI 在发行时自动签名并注入公钥是后续独立步骤，需要维护者离线密钥与仓库 secret，本分支不声称发行版已签名。
 
 ## 构建（Windows）
 
