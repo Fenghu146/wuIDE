@@ -145,8 +145,8 @@ pub fn shared_name_file_limit(file_count: usize) -> usize {
 ///
 /// These are the names another file can call or name as an API: functions,
 /// methods, types, traits, constants, macros and modules. What is left out —
-/// `field`, `variant`, `variable` and the generic `symbol` of a data file — is a
-/// name *inside* something: a struct field, an enum variant, a local, a JSON key.
+/// `field`, `variant`, `variable` and the generic `symbol` fallback — is a name
+/// *inside* something: a struct field, an enum variant or a local.
 /// Those spellings collide with unrelated code all over a repository — the
 /// `IconName` enum "defines" `Option`, `Box` and `File`; `EditorSettingsContent`
 /// "defines" `Menu`, `Full` and `Open` — and an edge through one of them says the
@@ -1538,6 +1538,25 @@ struct Candidate {
     local: bool,
 }
 
+/// `@item` node kinds that are data or document structure rather than a
+/// definition code can call.
+///
+/// The editor's outline queries capture JSON keys (`pair`), YAML mapping keys
+/// (`block_mapping_pair`), Markdown headings (`section`) and CSS rules
+/// (`rule_set`, `media_statement`, `@import`) exactly as they capture a
+/// function. Those are useful navigation targets in an editor outline, so the
+/// queries stay as they are; the repo map filters here on the captured kind
+/// instead of on a file extension. A setting named `dev` in a JSON file is not
+/// the `dev` a Rust file mentions, and a heading is not an API at all.
+const DOCUMENT_ITEM_KINDS: &[&str] = &[
+    "block_mapping_pair",
+    "import_statement",
+    "media_statement",
+    "pair",
+    "rule_set",
+    "section",
+];
+
 /// Runs the grammar's outline query and keeps one readable entry per
 /// definition name.
 ///
@@ -1577,6 +1596,9 @@ fn collect_symbols(
         ) else {
             continue;
         };
+        if DOCUMENT_ITEM_KINDS.contains(&item_node.kind()) {
+            continue;
+        }
         // An `impl` block is a container, not a definition: its members are
         // listed on their own and its name only repeats the implemented type.
         if item_node.kind() == "impl_item" {
@@ -2512,17 +2534,17 @@ fn module_of(source: &str) -> Vec<&str> {
     parts
 }
 
-/// Whether a file's definitions are data rather than names code can call.
-/// JSON keys and Markdown headings reach the map through the outline query with
-/// the generic `symbol` kind, and they are spelled like the code that consumes
-/// them: `assets/settings/default.json` "defines" `dev`, `light` and
-/// `dark`, and the Rust settings code mentions all three. Those edges are
-/// coincidences of spelling, not dependencies, and they put the defaults file
-/// and the locale bundles in the map's first page. A file whose every definition
-/// is such a name takes no part in the reference graph, on either side; it stays
-/// in the map with its definitions and zero counts.
+/// Whether a file speaks a data or document language, whose outline items are
+/// filtered out by [`DOCUMENT_ITEM_KINDS`].
+///
+/// Their names are spelled like the code that consumes them:
+/// `assets/settings/default.json` "defines" `dev`, `light` and `dark`, and the
+/// Rust settings code mentions all three. Those edges are coincidences of
+/// spelling, not dependencies. The definitions are gone now, so the family is
+/// what keeps the mention side out of the graph too; such a file is parsed but
+/// defines and references nothing.
 fn is_data_file(file: &ParsedFile) -> bool {
-    !file.symbols.is_empty() && file.symbols.iter().all(|symbol| &*symbol.kind == "symbol")
+    matches!(&*file.family, "json" | "markdown" | "yaml")
 }
 
 /// PageRank over the cross-file reference graph, and the `in`/`out` counts that
@@ -3943,6 +3965,88 @@ mod tests {
             .map_or("<missing>", |symbol| &symbol.kind)
     }
 
+    fn outline_symbols(
+        language_name: &str,
+        grammar_language: tree_sitter::Language,
+        text: &str,
+    ) -> Vec<SymbolEntry> {
+        let language = languages::language(language_name, grammar_language);
+        let grammar = language.grammar().expect("built-in grammar for test");
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&grammar.ts_language)
+            .expect("parseable language");
+        let tree = parser.parse(text, None).expect("source parses");
+        let config = grammar
+            .outline_config
+            .as_ref()
+            .expect("outline query for test language");
+        let mut cursor = tree_sitter::QueryCursor::new();
+        let mut matches = cursor.matches(&config.query, tree.root_node(), text.as_bytes());
+        assert!(
+            matches.next().is_some(),
+            "the fixture must match {language_name}'s outline query"
+        );
+        collect_symbols(Some(config), tree.root_node(), text)
+    }
+
+    #[test]
+    fn a_rust_function_is_still_a_symbol() {
+        let symbols = outline_symbols(
+            "rust",
+            tree_sitter_rust::LANGUAGE.into(),
+            "pub fn refresh() {}\n",
+        );
+        assert_eq!(symbols.len(), 1, "symbols: {symbols:?}");
+        assert_eq!(&*symbols[0].name, "refresh");
+        assert_eq!(&*symbols[0].kind, "function");
+    }
+
+    #[test]
+    fn a_javascript_function_is_still_a_symbol() {
+        let symbols = outline_symbols(
+            "javascript",
+            tree_sitter_typescript::LANGUAGE_TSX.into(),
+            "function refresh() {}\n",
+        );
+        assert!(
+            symbols.iter().any(|symbol| {
+                &*symbol.name == "refresh" && &*symbol.kind == "function"
+            }),
+            "symbols: {symbols:?}"
+        );
+    }
+
+    #[test]
+    fn json_keys_are_not_symbols() {
+        let symbols = outline_symbols(
+            "json",
+            tree_sitter_json::LANGUAGE.into(),
+            r#"{"dev": true, "theme": {"light": "ok"}}"#,
+        );
+        assert!(symbols.is_empty(), "symbols: {symbols:?}");
+    }
+
+    #[test]
+    fn markdown_headings_are_not_symbols() {
+        let symbols = outline_symbols(
+            "markdown",
+            tree_sitter_md::LANGUAGE.into(),
+            "# 一、模型层面的三处根本错位\n\nSome text.\n\n## 三、真正可以迁移的三样东西\n",
+        );
+        assert!(symbols.is_empty(), "symbols: {symbols:?}");
+    }
+
+    #[test]
+    fn yaml_keys_are_not_symbols() {
+        let symbols = outline_symbols(
+            "yaml",
+            tree_sitter_yaml::LANGUAGE.into(),
+            "dev: true\nlight: false\n",
+        );
+        assert!(symbols.is_empty(), "symbols: {symbols:?}");
+    }
+
     #[test]
     fn a_cpp_sorting_function_yields_one_function_and_no_parameters() {
         let symbols = cpp_symbols(
@@ -4377,13 +4481,10 @@ vector<int> bfs(int start) {
 
     #[test]
     fn a_data_file_takes_no_part_in_the_reference_graph() {
-        // JSON keys and Markdown headings are definitions of the generic
-        // `symbol` kind; their names are spelled like the code that consumes
-        // them, which is a coincidence rather than a dependency.
-        let mut keys = file("assets/settings/default.json", &["dev", "light"], &[]);
-        for symbol in &mut keys.symbols {
-            symbol.kind = "symbol".into();
-        }
+        // JSON keys and Markdown headings are not definitions. Their names are
+        // spelled like the code that consumes them, which is a coincidence
+        // rather than a dependency.
+        let keys = file_in_family("assets/settings/default.json", "json", &["dev", "light"], &[]);
         let mut files = vec![
             keys,
             file("src/settings.rs", &["Settings"], &[]),
