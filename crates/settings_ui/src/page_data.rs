@@ -8532,7 +8532,7 @@ fn agent_chat_page() -> SettingsPage {
         ]
     }
 
-    fn context_section() -> [SettingsPageItem; 3] {
+    fn context_section() -> [SettingsPageItem; 4] {
         [
             SettingsPageItem::SectionHeader(n!("Context")),
             SettingsPageItem::SettingItem(SettingItem {
@@ -8553,6 +8553,29 @@ fn agent_chat_page() -> SettingsPage {
                     },
                 }),
                 metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Compaction Level"),
+                description: n!(
+                    "How aggressively to compact when automatic compaction is on. Conservative keeps the most detail, Aggressive the least; Custom uses Context Limit."
+                ),
+                field: Box::new(SettingField {
+                    json_path: Some("agent_chat.auto_compact_mode"),
+                    pick: |settings_content| {
+                        settings_content.agent_chat.as_ref()?.auto_compact_mode.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .agent_chat
+                            .get_or_insert_default()
+                            .auto_compact_mode = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    should_do_titlecase: Some(false),
+                    ..Default::default()
+                })),
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {

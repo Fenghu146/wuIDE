@@ -1,6 +1,7 @@
 use agent_harness::{PermissionMode, ReasoningLevel};
 use settings::{
-    AgentChatAgent, AgentChatDefaultEffort, AgentChatWhileWorking, ClaudeCodePermissionDefault,
+    AgentChatAgent, AgentChatDefaultEffort, AgentChatWhileWorking, AutoCompactMode,
+    ClaudeCodePermissionDefault,
     CodexPermissionDefault, ContextTokens, DockSide, OpencodePermissionDefault, RegisterSetting,
     Settings,
 };
@@ -24,6 +25,7 @@ pub struct AgentChatSettings {
     pub notifications: bool,
     pub notify_only_in_background: bool,
     pub auto_compact_tokens: Option<u64>,
+    pub auto_compact_mode: AutoCompactMode,
     pub default_effort: Option<ReasoningLevel>,
     default_permissions: Vec<(AgentKind, PermissionMode)>,
     agents: Vec<AgentKind>,
@@ -104,6 +106,7 @@ impl Settings for AgentChatSettings {
                     .unwrap_or(ContextTokens(200_000))
                     .clamped()
             }),
+            auto_compact_mode: content.auto_compact_mode.unwrap_or_default(),
             default_effort: effort(content.default_effort.unwrap_or_default()),
             default_permissions: vec![
                 (

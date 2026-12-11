@@ -147,6 +147,7 @@ pub(crate) fn context_details(context: Option<ContextSnapshot>) -> String {
         ContextSnapshot {
             tokens: Some(tokens),
             window: Some(window),
+            ..
         } if window > 0 => format!(
             "{}\n{}",
             t!(
@@ -623,21 +624,24 @@ mod tests {
         assert!(
             context_details(Some(ContextSnapshot {
                 tokens: Some(0),
-                window: Some(200)
+                window: Some(200),
+                ..Default::default()
             }))
             .contains("200 tokens remaining")
         );
         assert!(
             context_details(Some(ContextSnapshot {
                 tokens: Some(250),
-                window: Some(200)
+                window: Some(200),
+                ..Default::default()
             }))
             .contains("0 tokens remaining")
         );
         assert_eq!(
             context_details(Some(ContextSnapshot {
                 tokens: Some(5417),
-                window: Some(1_048_576)
+                window: Some(1_048_576),
+                ..Default::default()
             })),
             "5,417 / 1,048,576 tokens\n1,043,159 tokens remaining"
         );

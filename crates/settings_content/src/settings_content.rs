@@ -1125,12 +1125,19 @@ pub struct AgentChatSettingsContent {
     ///
     /// Default: true
     pub notify_only_in_background: Option<bool>,
-    /// Compact Claude Code and Codex chats once their context reaches `auto_compact_limit`.
-    /// When off, each agent compacts on its own when the context is nearly full.
+    /// Compact chats once their context reaches the chosen level. When off,
+    /// each agent compacts on its own when the context is nearly full.
     ///
     /// Default: false
     pub auto_compact: Option<bool>,
+    /// How aggressively the IDE compacts when `auto_compact` is on. Levels
+    /// trigger at a fraction of the agent's real context window: conservative
+    /// 0.85, balanced 0.75, aggressive 0.5. Custom uses `auto_compact_limit`.
+    ///
+    /// Default: "balanced"
+    pub auto_compact_mode: Option<AutoCompactMode>,
     /// The context size, in tokens, at which to compact. Between 100K and 1M.
+    /// Used by the `custom` mode and as a cap for the other levels.
     ///
     /// Default: 200000
     pub auto_compact_limit: Option<ContextTokens>,
@@ -1274,6 +1281,30 @@ pub struct AgentChatAgentsContent {
     pub dsh: Option<bool>,
     /// Default: true
     pub pi: Option<bool>,
+}
+
+#[with_fallible_options]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    Default,
+    PartialEq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoCompactMode {
+    Conservative,
+    #[default]
+    #[strum(serialize = "Balanced")]
+    Balanced,
+    Aggressive,
+    Custom,
 }
 
 #[with_fallible_options]
