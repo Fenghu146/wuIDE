@@ -27,7 +27,10 @@ use workspace::{
 };
 use worktree::{EntryKind, WorktreeId};
 
-use crate::conventions::{AGENTS_FILE_NAME, AGENTS_TEMPLATE};
+use crate::conventions::{
+    AGENTS_FILE_NAME, BuildSystem, detect_build_system, draft_agents_md, gather_conventions,
+    is_empty_template,
+};
 use crate::repo_map_settings::RepoMapSettings;
 use crate::snapshot;
 use crate::symbol_map::{self, SourceFile, SymbolLine, SymbolMap};
@@ -250,7 +253,9 @@ impl RepoMapPanel {
         cx.notify();
     }
 
-    fn create_agents_md(
+    /// Opens an existing AGENTS.md, or drafts one from the repo map when the
+    /// file is missing or still the unfilled starter template.
+    fn open_or_draft_agents_md(
         &mut self,
         worktree_id: WorktreeId,
         root_path: PathBuf,
@@ -263,8 +268,82 @@ impl RepoMapPanel {
         let project = workspace.read(cx).project().clone();
         let fs = project.read(cx).fs().clone();
         let file_path = root_path.join(AGENTS_FILE_NAME);
-        let content = AGENTS_TEMPLATE.to_string();
+        let rel = RelPath::new(Path::new(AGENTS_FILE_NAME), PathStyle::local())
+            .ok()
+            .map(|rel| rel.into_arc());
+        let Some(rel) = rel else {
+            log::error!("invalid AGENTS.md relative path");
+            return;
+        };
+
+        let mut module_names: Vec<String> = Vec::new();
+        let mut build_system: Option<BuildSystem> = None;
+        if let Some(structure) = self
+            .structures
+            .iter()
+            .find(|structure| structure.worktree_id == worktree_id)
+        {
+            module_names = structure
+                .root
+                .dirs
+                .iter()
+                .map(|dir| dir.name.to_string())
+                .collect();
+            let root_file_names: Vec<&str> = structure
+                .root
+                .files
+                .iter()
+                .map(|file| file.name.as_ref())
+                .collect();
+            build_system = detect_build_system(&root_file_names);
+        }
+
         self._refresh_task = cx.spawn_in(window, async move |this, cx| {
+            if fs.is_file(&file_path).await {
+                match fs.load(&file_path).await {
+                    Ok(content) if !is_empty_template(&content) => {
+                        workspace
+                            .update_in(cx, |workspace, window, cx| {
+                                workspace
+                                    .open_path(
+                                        ProjectPath {
+                                            worktree_id,
+                                            path: rel.clone(),
+                                        },
+                                        None,
+                                        true,
+                                        window,
+                                        cx,
+                                    )
+                                    .detach_and_log_err(cx);
+                            })
+                            .log_err();
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        let message = t!(
+                            "Failed to read {path}: {error}",
+                            path = file_path.display().to_string(),
+                            error = error.to_string()
+                        )
+                        .to_string();
+                        log::error!("{message}");
+                        workspace
+                            .update_in(cx, |workspace, _window, cx| {
+                                workspace.show_toast(
+                                    Toast::new(NotificationId::unique::<RepoMapPanel>(), message)
+                                        .autohide(),
+                                    cx,
+                                )
+                            })
+                            .log_err();
+                        return;
+                    }
+                }
+            }
+
+            let content = draft_agents_md(&module_names, build_system);
             if let Err(error) = fs.write(file_path.as_path(), content.as_bytes()).await {
                 let message = t!(
                     "Failed to create {path}: {error}",
@@ -286,13 +365,6 @@ impl RepoMapPanel {
             }
 
             // Bring the new file into the snapshot before opening it.
-            let rel = RelPath::new(Path::new(AGENTS_FILE_NAME), PathStyle::local())
-                .ok()
-                .map(|rel| rel.into_arc());
-            let Some(rel) = rel else {
-                log::error!("invalid AGENTS.md relative path");
-                return;
-            };
             let refresh = workspace
                 .update_in(cx, |workspace, _window, cx| {
                     let project = workspace.project().clone();
@@ -316,8 +388,21 @@ impl RepoMapPanel {
                 panel.refresh(cx);
             })
             .log_err();
+
+            let verified = gather_conventions(&[root_path])
+                .iter()
+                .any(|doc| doc.path == file_path);
+            let message = if verified {
+                t!("AGENTS.md draft ready for review; conventions verified").to_string()
+            } else {
+                t!("AGENTS.md draft saved, but conventions could not be verified").to_string()
+            };
             workspace
                 .update_in(cx, |workspace, window, cx| {
+                    workspace.show_toast(
+                        Toast::new(NotificationId::unique::<RepoMapPanel>(), message).autohide(),
+                        cx,
+                    );
                     workspace
                         .open_path(
                             ProjectPath {
@@ -566,29 +651,13 @@ impl RepoMapPanel {
                     .on_click(cx.listener({
                         let worktree_id = *worktree_id;
                         let root_path = root_path.clone();
-                        let rel = rel.clone();
-                        move |this, _: &ClickEvent, window, cx| match rel.clone() {
-                            Some(rel) => {
-                                this.workspace
-                                    .update(cx, |workspace, cx| {
-                                        workspace
-                                            .open_path(
-                                                ProjectPath {
-                                                    worktree_id,
-                                                    path: rel,
-                                                },
-                                                None,
-                                                true,
-                                                window,
-                                                cx,
-                                            )
-                                            .detach_and_log_err(cx);
-                                    })
-                                    .log_err();
-                            }
-                            None => {
-                                this.create_agents_md(worktree_id, root_path.clone(), window, cx);
-                            }
+                        move |this, _: &ClickEvent, window, cx| {
+                            this.open_or_draft_agents_md(
+                                worktree_id,
+                                root_path.clone(),
+                                window,
+                                cx,
+                            );
                         }
                     }))
                     .into_any_element()
