@@ -61,3 +61,17 @@ jobs:
             2) echo "mcp types: skipped (tsc unavailable)" ;;
             *) echo "::warning::mcp types: unexpected exit $status" ;;
           esac
+
+  # The Linux node binary is gitignored, so the offline verifier cannot check
+  # the committed tree here. Fetch from the digest manifest first, then verify
+  # what actually landed. This proves the build-time path from #12 in CI.
+  runtime-fetch-proof:
+    name: runtime fetch proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch runtimes from the digest manifest
+        run: script/fetch-agent-runtimes --target x86_64-unknown-linux-gnu
+      - name: Verify the fetched tree
+        run: script/verify-agent-runtimes

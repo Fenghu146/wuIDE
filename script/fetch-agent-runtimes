@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+
+# Fetches the runtimes declared in crates/wu/resources/agents/RUNTIMES.json into
+# a cache, checks their SHA-256 digests, and only then installs them into the
+# agents tree. Set WU_RUNTIME_CACHE_DIR to move the cache off the temp directory.
+
+set -euo pipefail
+
+script_directory="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec node "${script_directory}/agent-runtimes.js" fetch "$@"

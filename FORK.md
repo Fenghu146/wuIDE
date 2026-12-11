@@ -71,6 +71,7 @@
 - `script/bundle-mac`：把对应架构的 `dsh-acp-darwin-*` 复制到 `Contents/Resources/agents/dsh-acp`。
 - `script/bundle-linux`：把 `dsh-acp-linux-*` 复制到 `libexec/agents/dsh-acp`，并带上 `node` 与 `node_modules/`。
 - `script/fetch-node`：macOS / Linux 打包时下载固定版本（当前 `24.22.1`，与仓库里的 `node.exe` 对齐）的官方 Node，并按 `SHASUMS256.txt` 校验；Windows 直接使用仓库里的 `node.exe`。
+- `crates/wu/resources/agents/RUNTIMES.json` 是运行时版本、下载 URL 与 SHA-256 的机器可读唯一来源（`VERSIONS.md` 保留人读说明）：Node 各平台的摘要来自官方 `SHASUMS256.txt`，`dsh-acp` 六平台二进制来自官方 npm tarball，`node_modules` 由带 `integrity` 的 `package-lock.json` 固定。设置 `WU_FETCH_RUNTIMES=1` 后，三个打包脚本改调 `script/fetch-agent-runtimes`：先下载到仓库外的缓存（默认系统临时目录，可用 `WU_RUNTIME_CACHE_DIR` 改），校验摘要后才安装到 `agents/`，再由 `script/verify-agent-runtimes` 离线校验；不设置时行为不变，仍用入库文件。可用 `node --test script/agent-runtimes.test.js` 离线测试校验器。
 - 三个平台的打包脚本都会在缺少 `dsh-acp` 或 `node_modules/` 时直接失败，避免发出一个“设置里能看到智能体、点开却起不来”的包；缺少 `node` 只警告，因为 macOS/Linux 可以退回到 `PATH` 里的系统 Node。
 - 运行期在 exe 同级的 `agents/`、`resources/agents/`、macOS `Contents/Resources/agents/`、Linux `libexec/agents/` 中查找内置二进制。
 - **单独拷 exe 使用时，必须把 `agents/` 一起拷到 exe 旁边（或设置 `WU_AGENT_BIN_DIR`）**，否则 DeepSeek 与 Pi 不可用。查找顺序：`WU_AGENT_BIN_DIR` → exe 旁的发版位置（同上）→ 从 exe 目录、进程 cwd 与当前会话的项目根目录向上找 `crates/wu/resources/agents` 或 `agents/` → `PATH`。成功解析一次后在同一进程内记住，后续轮次不再依赖 cwd；解析失败时错误信息会列出尝试过的目录。
@@ -103,7 +104,7 @@
 ## 已知限制
 
 - **Pi 的 Node 运行时**：Windows 使用入库的 `node.exe`；macOS / Linux 由 `script/fetch-node` 在打包时下载对应架构的官方 Node（`crates/wu/resources/agents/node` 被 `.gitignore` 忽略）并校验 SHA256，因此打包机需要能访问 `nodejs.org`。打包脚本在缺少 `node`、`dsh-acp` 或 `node_modules` 时都会失败，不再发出缺少智能体的包。
-- 仓库直接提交了 `crates/wu/resources/agents/` 下的运行时（`node_modules` 约 16k 个文件、`node.exe` 约 90MB）。这样做是因为打包脚本不做 `npm install`；如果要瘦身，需要先把“构建时下载/安装运行时”接进 `bundle-*` 与 CI，并重写 git 历史。
+- 仓库仍然直接提交了 `crates/wu/resources/agents/` 下的运行时（`node_modules` 约 16k 个文件、`node.exe` 约 90MB），所以克隆当前仍然很大。构建时下载与校验的路径已经接好（`RUNTIMES.json` + `script/fetch-agent-runtimes`，通过 `WU_FETCH_RUNTIMES=1` 启用），但入库文件暂作为回退保留，本轮不删除；真正瘦身与重写 git 历史是后续单独一步。
 - **DeepSeek** 的 API 密钥可在「设置 → 智能体」里填入（`agent_chat.deepseek_api_key`）；也继续支持 `DEEPSEEK_API_KEY` 环境变量与 `dsh-acp --api-key` 命令行参数。优先级为设置值 > 环境变量 > 命令行参数；新对话菜单会在缺少密钥时标注 DeepSeek 未就绪。
 - 若本机没有 Pi 配置，首次启动无法导入模型/凭据，需要在终端执行一次 `pi` 登录/配置，或用 cc-switch 写入一份。首次导入之后沙盒副本就是唯一来源：cc-switch 的后续切换不会自动生效，需要在「设置 → 智能体」点「从全局配置重新同步 Pi」手动拉取。
 - Pi 的隔离 `$HOME`（`Wu/agents/pi-home`）里存着 API 凭据和完整会话记录，现在目录是 `0700`、文件是 `0600`（`acp.rs` 的 `restrict_to_owner`）。在修复之前它跟 umask 走，默认是 `0755`/`0644`，同机其他用户可读。
