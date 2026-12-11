@@ -8,7 +8,7 @@
 - 新增通用 ACP（Agent Client Protocol）驱动：`crates/agent_harness/src/acp.rs`，复用仓库已有的换行分隔 JSON-RPC 层（`jsonrpc.rs`），把 ACP 的 `session/update` 翻译成 Wu 的 `AgentEvent` 流。
 - 两种智能体通过 ACP 适配器运行：
   - **DeepSeek**：内置 `dsh-acp` 原生二进制（`@brokkai/dsh-acp`，无需 Node）。
-  - **Pi**：内置 Node 运行时 + `pi-acp` + `@earendil-works/pi-coding-agent`（`crates/wu/resources/agents/node_modules`）。
+  - **Pi**：内置 Node 运行时 + `pi-acp` + `@earendil-works/pi-coding-agent`（打包时按 `RUNTIMES.json` 下载并校验到 `crates/wu/resources/agents/node_modules`，不再入库）。
 - 类型系统改动：`HarnessId::{Dsh,Pi}`、`AgentKind::{DeepSeek,Pi}`、`AgentChatAgent::{DeepSeek,Pi}`、设置项 `agent_chat.agents.{dsh,pi}`，所有穷举 match 已补齐。
 
 ## 2. 智能体按需启动、闲置即退出
@@ -70,9 +70,9 @@
 - `script/bundle-windows.ps1`：把 `crates/wu/resources/agents/*.exe`、`node_modules/` 与 `licenses/` 复制进安装包；`crates/wu/resources/windows/zed.iss` 增加 `agents\*`、`LICENSE.txt`、`NOTICE` 条目。
 - `script/bundle-mac`：把对应架构的 `dsh-acp-darwin-*` 复制到 `Contents/Resources/agents/dsh-acp`。
 - `script/bundle-linux`：把 `dsh-acp-linux-*` 复制到 `libexec/agents/dsh-acp`，并带上 `node` 与 `node_modules/`。
-- `script/fetch-node`：macOS / Linux 打包时下载固定版本（当前 `24.22.1`，与仓库里的 `node.exe` 对齐）的官方 Node，并按 `SHASUMS256.txt` 校验；Windows 直接使用仓库里的 `node.exe`。
-- `crates/wu/resources/agents/RUNTIMES.json` 是运行时版本、下载 URL 与 SHA-256 的机器可读唯一来源（`VERSIONS.md` 保留人读说明）：Node 各平台的摘要来自官方 `SHASUMS256.txt`，`dsh-acp` 六平台二进制来自官方 npm tarball，`node_modules` 由带 `integrity` 的 `package-lock.json` 固定。设置 `WU_FETCH_RUNTIMES=1` 后，三个打包脚本改调 `script/fetch-agent-runtimes`：先下载到仓库外的缓存（默认系统临时目录，可用 `WU_RUNTIME_CACHE_DIR` 改），校验摘要后才安装到 `agents/`，再由 `script/verify-agent-runtimes` 离线校验；不设置时行为不变，仍用入库文件。可用 `node --test script/agent-runtimes.test.js` 离线测试校验器。
-- 三个平台的打包脚本都会在缺少 `dsh-acp` 或 `node_modules/` 时直接失败，避免发出一个“设置里能看到智能体、点开却起不来”的包；缺少 `node` 只警告，因为 macOS/Linux 可以退回到 `PATH` 里的系统 Node。
+- `script/fetch-node`：手动下载固定版本（当前 `24.22.1`）的官方 Node 并按 `SHASUMS256.txt` 校验的工具，可用于修复本地运行时树；打包脚本现在默认由 `script/fetch-agent-runtimes` 统一获取 Node，不再调用它。
+- `crates/wu/resources/agents/RUNTIMES.json` 是运行时版本、下载 URL 与 SHA-256 的机器可读唯一来源（`VERSIONS.md` 保留人读说明）：Node 各平台的摘要来自官方 `SHASUMS256.txt`，`dsh-acp` 六平台二进制来自官方 npm tarball，`node_modules` 由带 `integrity` 的 `package-lock.json` 固定。三个打包脚本**默认**调用 `script/fetch-agent-runtimes`：先下载到仓库外的缓存（默认系统临时目录，可用 `WU_RUNTIME_CACHE_DIR` 改），校验摘要后才安装到 `agents/`，再由 `script/verify-agent-runtimes` 离线校验。离线构建若本地已有完整运行时，可设 `WU_USE_COMMITTED_RUNTIMES=1`（或 `WU_FETCH_RUNTIMES=0`）跳过下载；此时缺少任何必需文件，打包会直接失败。可用 `node --test script/agent-runtimes.test.js` 离线测试校验器。
+- 三个平台的打包脚本都会在缺少 `node`、`dsh-acp` 或 `node_modules/` 时直接失败，避免发出一个“设置里能看到智能体、点开却起不来”的包。
 - 运行期在 exe 同级的 `agents/`、`resources/agents/`、macOS `Contents/Resources/agents/`、Linux `libexec/agents/` 中查找内置二进制。
 - **单独拷 exe 使用时，必须把 `agents/` 一起拷到 exe 旁边（或设置 `WU_AGENT_BIN_DIR`）**，否则 DeepSeek 与 Pi 不可用。查找顺序：`WU_AGENT_BIN_DIR` → exe 旁的发版位置（同上）→ 从 exe 目录、进程 cwd 与当前会话的项目根目录向上找 `crates/wu/resources/agents` 或 `agents/` → `PATH`。成功解析一次后在同一进程内记住，后续轮次不再依赖 cwd；解析失败时错误信息会列出尝试过的目录。
 - 许可证随包分发（GPL 要求）：三个平台的脚本都把 `LICENSE-GPL`、`LICENSE-APACHE`、`NOTICE` 放进包里（macOS `Contents/Resources/`、Linux `share/licenses/`、Windows 安装目录），Windows 安装器还用拼好的 `LICENSE.txt` 作为 `LicenseFile` 在安装前展示。内置运行时的许可证在 `crates/wu/resources/agents/licenses/`，版本与校验方式记在 `agents/VERSIONS.md`，缺文件时打包直接失败。
@@ -103,8 +103,9 @@
 
 ## 已知限制
 
-- **Pi 的 Node 运行时**：Windows 使用入库的 `node.exe`；macOS / Linux 由 `script/fetch-node` 在打包时下载对应架构的官方 Node（`crates/wu/resources/agents/node` 被 `.gitignore` 忽略）并校验 SHA256，因此打包机需要能访问 `nodejs.org`。打包脚本在缺少 `node`、`dsh-acp` 或 `node_modules` 时都会失败，不再发出缺少智能体的包。
-- 仓库仍然直接提交了 `crates/wu/resources/agents/` 下的运行时（`node_modules` 约 16k 个文件、`node.exe` 约 90MB），所以克隆当前仍然很大。构建时下载与校验的路径已经接好（`RUNTIMES.json` + `script/fetch-agent-runtimes`，通过 `WU_FETCH_RUNTIMES=1` 启用），但入库文件暂作为回退保留，本轮不删除；真正瘦身与重写 git 历史是后续单独一步。
+- **内置运行时不再入库**：Node（`node.exe` / `node`，当前 24.22.1）与 `node_modules/` 都由打包脚本按 `RUNTIMES.json` 下载、校验后放入 `crates/wu/resources/agents/`，三者都在 `.gitignore` 中；打包机默认需要访问 `nodejs.org` 与 npm registry。离线构建只有在本地已有完整文件、且设置 `WU_USE_COMMITTED_RUNTIMES=1` 或 `WU_FETCH_RUNTIMES=0` 时才能跳过下载；缺少 `node`、`dsh-acp` 或 `node_modules` 时打包脚本仍直接失败，不会发出缺少智能体的包。
+- **新克隆不再自带运行时**：`node_modules/` 与 `node.exe` 已从 git 删除（约 16,190 个文件、90MB），新克隆从此变小。源码检出首次使用内置智能体前，需先运行 `script/fetch-agent-runtimes`；直接跑打包脚本时它们默认会先抓取并校验，无须手动执行。离线跳过开关只在本地已有文件时有效。
+- **不重写历史（本轮决定）**：现有克隆仍带着旧提交里的运行时，体积不会自动变小。刻意不改写历史，以免作废现有克隆和 `sync/*` 标签；若将来要清理旧对象，只能在各方协调好的独立操作中重写并重新打标签。
 - **DeepSeek** 的 API 密钥可在「设置 → 智能体」里填入（`agent_chat.deepseek_api_key`）；也继续支持 `DEEPSEEK_API_KEY` 环境变量与 `dsh-acp --api-key` 命令行参数。优先级为设置值 > 环境变量 > 命令行参数；新对话菜单会在缺少密钥时标注 DeepSeek 未就绪。
 - 若本机没有 Pi 配置，首次启动无法导入模型/凭据，需要在终端执行一次 `pi` 登录/配置，或用 cc-switch 写入一份。首次导入之后沙盒副本就是唯一来源：cc-switch 的后续切换不会自动生效，需要在「设置 → 智能体」点「从全局配置重新同步 Pi」手动拉取。
 - Pi 的隔离 `$HOME`（`Wu/agents/pi-home`）里存着 API 凭据和完整会话记录，现在目录是 `0700`、文件是 `0600`（`acp.rs` 的 `restrict_to_owner`）。在修复之前它跟 umask 走，默认是 `0755`/`0644`，同机其他用户可读。

@@ -27,23 +27,22 @@ In the manifest, `sha256` is the digest of the installed file. For archives,
 `archiveSha256` is the digest of the downloaded archive and `innerPath` is the
 member to extract. Both are checked before a file is installed.
 
-With `WU_FETCH_RUNTIMES=1`, `script/bundle-mac`, `script/bundle-linux` and
-`script/bundle-windows.ps1` call `script/fetch-agent-runtimes`, which downloads
-each runtime to a cache outside the repository, verifies its digests, and only
-then installs it here. They then call `script/verify-agent-runtimes`, which
-checks the installed tree without network access. Without the flag the previous
-behaviour is unchanged: the committed files are used, and `script/fetch-node`
-still downloads Node on macOS and Linux. The cache defaults to the system temp
-directory and can be moved with `WU_RUNTIME_CACHE_DIR`. The committed files are
-kept as the fallback while the fetch path is being proved; removing them from
-git is a separate step.
+`script/bundle-mac`, `script/bundle-linux` and `script/bundle-windows.ps1` call
+`script/fetch-agent-runtimes` by default: it downloads each runtime to a cache
+outside the repository, verifies its digests, and only then installs it here.
+They then call `script/verify-agent-runtimes`, which checks the installed tree
+without network access. Offline builds that already have a complete local tree
+can skip the fetch with `WU_USE_COMMITTED_RUNTIMES=1` (or
+`WU_FETCH_RUNTIMES=0`); the bundle then fails if a required runtime is missing.
+The cache defaults to the system temp directory and can be moved with
+`WU_RUNTIME_CACHE_DIR`.
 
-On a fresh checkout, `script/verify-agent-runtimes` passes for a Windows target,
-but reports the gitignored `node` as missing for macOS and Linux targets until
-`script/fetch-agent-runtimes` has installed it. That is expected, not a digest
-failure.
+`node.exe`, `node` and `node_modules/` are no longer committed. On a fresh
+checkout, `script/verify-agent-runtimes` therefore reports them missing for
+every target until `script/fetch-agent-runtimes` has installed them. That is
+expected, not a digest failure.
 
-## Verifying what is checked in
+## Verifying the sources
 
 `dsh-acp` binaries are byte-identical to the ones published in the npm tarball
 for the version above. To confirm after an upgrade:
@@ -56,12 +55,12 @@ curl -sL https://registry.npmjs.org/@brokkai/dsh-acp/-/dsh-acp-0.5.0.tgz \
 shasum -a 256 dsh-acp-darwin-aarch64
 ```
 
-`node.exe` is the official `win-x64/node.exe` from `nodejs.org/dist/v24.22.1`,
-verified against that release's `SHASUMS256.txt`. On macOS and Linux, `node` is
-not checked in: `script/fetch-node` downloads the official build for the target
-architecture at packaging time and verifies it the same way. `RUNTIMES.json`
-records the exact URL and digest for each target; `script/fetch-agent-runtimes`
-uses those entries when `WU_FETCH_RUNTIMES=1`.
+`node.exe` / `node` is the official Node.js build for the target from
+`nodejs.org/dist/v24.22.1`, verified against that release's `SHASUMS256.txt`.
+Neither is checked in: `script/fetch-agent-runtimes` downloads the official
+build for the target architecture at packaging time (`script/fetch-node` remains
+for manually repairing a local tree). `RUNTIMES.json` records the exact URL and
+digest for each target.
 
 `node_modules` is installed from `package-lock.json`, which pins every one of
 the 126 packages with an `integrity` hash. Reinstall it with:

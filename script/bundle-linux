@@ -13,6 +13,9 @@ Build a release .tar.gz for Linux.
 Options:
   -h, --help     Display this help and exit.
   --flatpak      Set ZED_BUNDLE_TYPE=flatpak so that this can be included in system info
+
+The agent runtimes are fetched by default. For an offline build with a local
+copy, set WU_USE_COMMITTED_RUNTIMES=1 (or WU_FETCH_RUNTIMES=0) to skip the fetch.
   "
 }
 
@@ -113,14 +116,15 @@ if [[ -n "${WU_REMOTE_SERVER_ONLY:-}" ]]; then
     exit 0
 fi
 
-# The committed runtime tree is the default until issue #12 removes it. With
-# WU_FETCH_RUNTIMES=1 every runtime comes from RUNTIMES.json instead, and is
-# verified before the long build starts.
-if [[ "${WU_FETCH_RUNTIMES:-}" == "1" ]]; then
+# The runtime trees are no longer in git, so a bundle fetches and verifies them
+# before the long build starts. Offline builds with a local copy can opt out with
+# WU_USE_COMMITTED_RUNTIMES=1 or WU_FETCH_RUNTIMES=0; the copy steps below then
+# fail with a clear error if a required runtime is missing.
+if [[ "${WU_USE_COMMITTED_RUNTIMES:-}" == "1" || "${WU_FETCH_RUNTIMES:-}" == "0" ]]; then
+    echo "Using the local agents tree; skipping the runtime fetch (offline opt-out)"
+else
     script/fetch-agent-runtimes --target "${target_triple}"
     script/verify-agent-runtimes --target "${target_triple}"
-else
-    script/fetch-node "${target_triple}"
 fi
 
 # Generate the licenses first, so they can be baked into the binaries. Fetch the
