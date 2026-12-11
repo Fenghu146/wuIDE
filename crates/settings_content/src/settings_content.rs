@@ -1155,6 +1155,10 @@ pub struct AgentChatSettingsContent {
     ///
     /// Default: ""
     pub deepseek_api_key: Option<String>,
+    /// Whether the first-run credential setup prompt has been seen for each agent.
+    /// Written when the prompt is dismissed or an action is taken; older files
+    /// load with no prompt marked as seen.
+    pub first_run_setup_seen: Option<AgentChatFirstRunSetupSeenContent>,
     /// What a message sent while the agent is working does.
     ///
     /// Default: "queue"
@@ -1266,6 +1270,14 @@ pub struct AgentChatDefaultPermissionContent {
     pub dsh: Option<OpencodePermissionDefault>,
     /// Default: "auto"
     pub pi: Option<OpencodePermissionDefault>,
+}
+
+#[with_fallible_options]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, Default, PartialEq)]
+#[serde(default)]
+pub struct AgentChatFirstRunSetupSeenContent {
+    pub deepseek: Option<bool>,
+    pub pi: Option<bool>,
 }
 
 #[with_fallible_options]

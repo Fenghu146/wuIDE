@@ -327,5 +327,14 @@
   "Compaction history": "压缩历史",
   "No snapshots recorded yet.": "尚无快照记录。",
   "{count} active files": "{count} 个活动文件",
-  "Snapshot analytics only; full message text is not stored here.": "此处仅为快照分析，不保存完整消息文本。"
+  "Snapshot analytics only; full message text is not stored here.": "此处仅为快照分析，不保存完整消息文本。",
+  "{name} needs credentials": "{name} 缺少凭据",
+  "{name} runs with a private HOME, so it cannot see credentials from your global config until you import them or enter a key here.": "{name} 使用私有 HOME 运行，只有导入全局配置或在此输入密钥后，才能看到其中的凭据。",
+  "Import from global Pi config": "从全局配置导入 Pi",
+  "Imported {count} Pi configuration files": "已导入 {count} 个 Pi 配置文件",
+  "No global Pi configuration found; sign in with Pi or use cc-switch first": "未找到全局 Pi 配置；请先使用 Pi 登录或通过 cc-switch 写入配置。",
+  "Could not import Pi configuration; see the log for details": "导入 Pi 配置失败，详情请查看日志。",
+  "Enter DeepSeek API key": "输入 DeepSeek API 密钥",
+  "Open Agent Chat settings": "打开智能体对话设置",
+  "Read setup docs": "查看设置文档"
 }

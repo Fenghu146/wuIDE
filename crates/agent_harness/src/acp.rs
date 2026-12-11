@@ -1256,6 +1256,52 @@ fn local_gateway_reachable() -> bool {
         })
 }
 
+/// Whether Pi can work with the isolated config as it stands. The first-run
+/// setup prompt uses the same test as the provider seeder, so it only appears
+/// when Pi has neither a credentialed provider nor a reachable local gateway.
+/// This performs a short local socket read, so callers should run it off the
+/// UI thread.
+pub fn pi_has_usable_credentials() -> bool {
+    let agent_dir = paths::agents_data_dir()
+        .join("pi-home")
+        .join(".pi")
+        .join("agent");
+    let models = std::fs::read_to_string(agent_dir.join("models.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    models.is_some_and(|models| first_credentialed_provider(&models).is_some())
+        || local_gateway_reachable()
+}
+
+/// First provider in `models.json` that carries a credential, with its first
+/// model id. The local gateway is preferred so an existing local setup is kept
+/// as the default; both the seeder and the credential check share this order.
+fn first_credentialed_provider(models: &Value) -> Option<(String, Option<String>)> {
+    let providers = models.get("providers")?.as_object()?;
+    let mut names: Vec<&String> = providers.keys().collect();
+    names.sort_by_key(|name| u8::from(name.as_str() != LOCAL_PROVIDER_ID));
+    for name in names {
+        let Some(entry) = providers.get(name) else {
+            continue;
+        };
+        let has_key = entry
+            .get("apiKey")
+            .and_then(Value::as_str)
+            .is_some_and(|key| !key.is_empty());
+        if has_key {
+            let first_model = entry
+                .get("models")
+                .and_then(Value::as_array)
+                .and_then(|list| list.first())
+                .and_then(|model| model.get("id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            return Some((name.clone(), first_model));
+        }
+    }
+    None
+}
+
 fn ensure_local_pi_provider(agent_dir: &Path, settings_path: &Path) -> std::io::Result<()> {
     ensure_local_pi_provider_with(agent_dir, settings_path, local_gateway_reachable())
 }
@@ -1281,29 +1327,7 @@ fn ensure_local_pi_provider_with(
 
     // Pick the provider we will default to: the local gateway if present, else
     // any provider that carries a credential, together with its first model.
-    let mut chosen: Option<(String, Option<String>)> = None;
-    if let Some(providers) = models.get("providers").and_then(Value::as_object) {
-        let mut names: Vec<&String> = providers.keys().collect();
-        names.sort_by_key(|name| u8::from(name.as_str() != LOCAL_PROVIDER_ID));
-        for name in names {
-            let entry = &providers[name];
-            let has_key = entry
-                .get("apiKey")
-                .and_then(Value::as_str)
-                .is_some_and(|key| !key.is_empty());
-            if has_key {
-                let first_model = entry
-                    .get("models")
-                    .and_then(Value::as_array)
-                    .and_then(|list| list.first())
-                    .and_then(|model| model.get("id"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                chosen = Some((name.clone(), first_model));
-                break;
-            }
-        }
-    }
+    let mut chosen = first_credentialed_provider(&models);
 
     if chosen.is_none() {
         if !gateway_reachable {
@@ -2861,6 +2885,32 @@ mod tests {
         assert_eq!(settings["defaultModel"], "auto/deepseek-v4.1-flash");
         assert!(settings.get("packages").is_none());
         assert!(settings.get("enabledModels").is_none());
+    }
+
+    #[test]
+    fn credentialed_provider_check_prefers_local_gateway_and_skips_empty_keys() {
+        let models = json!({
+            "providers": {
+                "remote": { "apiKey": "", "models": [{ "id": "remote-model" }] },
+                "other": { "apiKey": "secret", "models": [{ "id": "other-model" }] },
+                "magpie": { "apiKey": "magpie", "models": [{ "id": "local-model" }] }
+            }
+        });
+        assert_eq!(
+            first_credentialed_provider(&models),
+            Some(("magpie".to_owned(), Some("local-model".to_owned())))
+        );
+    }
+
+    #[test]
+    fn credentialed_provider_check_ignores_providers_without_keys() {
+        let models = json!({
+            "providers": {
+                "remote": { "models": [{ "id": "remote-model" }] }
+            }
+        });
+        assert_eq!(first_credentialed_provider(&models), None);
+        assert_eq!(first_credentialed_provider(&json!({})), None);
     }
 
     #[test]
