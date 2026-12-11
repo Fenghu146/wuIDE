@@ -16,6 +16,7 @@ default = []
 test-support = []
 
 [dependencies]
+agent_harness.workspace = true
 anyhow.workspace = true
 component.workspace = true
 editor.workspace = true
