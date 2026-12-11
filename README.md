@@ -18,6 +18,7 @@ WuIDE is a fast, native code editor written in Rust, with a clean, modern design
 
 - ⚡ **Native and fast.** No Electron or webviews. Opens instantly and stays responsive on large views.
 - 🍃 **Lightweight.** A lower memory footprint than VS Code and Zed. See [benchmarks](./docs/memory-benchmark.md).
+- 📈 **Tracked in CI.** Peak RSS and cold start are measured on demand and weekly; regressions warn without blocking merges. See the [advisory regression](./docs/memory-benchmark.md#ci-advisory-regression).
 - 👾 **Coding agents included.** Built-in support for Claude Code, Codex, OpenCode, DeepSeek, and Pi, each switchable in settings.
 - 🔎 **Project context for Pi.** The built-in Pi agent can read the repository map and diagnostics, and search the working tree including untracked files, through MCP tools.
 - 🧠 **Agents start on demand.** Each agent process is spawned for a turn and released when the turn ends, instead of staying resident.

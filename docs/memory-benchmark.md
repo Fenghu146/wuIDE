@@ -50,3 +50,40 @@ Software-rendering allocations contribute to these results. Hardware-GPU desktop
 ## Reproduce
 
 See the [benchmark runner](../script/memory-benchmark-linux.py). It supports Linux and requires Python 3.11+, Xvfb, `xauth`, `dbus-run-session`, `xdotool`, `xwininfo`, `xclip`, ImageMagick, and a working Vulkan driver.
+
+## CI advisory regression
+
+The [workflow](../.github/workflows/memory-regression.yml) turns cold start and peak memory into a recurring regression check. It is **advisory**: a threshold breach emits a GitHub Actions warning annotation and a warning row in the job summary, but never fails the job and never blocks a pull request.
+
+### Fixed workload
+
+[`memory-regression.json`](../script/memory-regression.json) pins the input repository and the operation sequence so runs are comparable:
+
+- Fixture: commit `c0cf179d92d79a2f5e49cde52fe311c776642da9` of this repository, the four source files used above, and a generated 200,000-line `benchmark-large.log` (21.9 MiB).
+- Operations, in order: **open** `crates/rope/src/rope.rs`, **search** for `pub struct Rope`, **scroll** `crates/editor/src/editor.rs`, then **large file** (open the log, search `request=123456` and page through it).
+- Each run uses a fresh `--user-data-dir`; automatic updates, telemetry and language servers are disabled. Cold start is `starting wu version` → `Rendered first frame`. Peak RSS is the largest sampled process-tree working set during the sequence.
+
+### Results and warning thresholds
+
+| Metric | Baseline on this page | Warning threshold |
+| --- | ---: | ---: |
+| Settled idle PSS | 382.5 MiB | — |
+| Search PSS | 582.9 MiB | — |
+| Large-file PSS | 832.7 MiB | — |
+| CI cold start (median) | not yet recorded | 8 s |
+| CI peak RSS (largest sample) | not yet recorded | 900 MiB |
+
+The limits are deliberately loose so a runner's normal variance does not produce noise. The comparison numbers are Linux PSS under software rendering; the CI job reports the Windows process-tree working set, so they are context rather than a directly comparable threshold. Each run writes its measured values to the job summary and to an uploaded `memory-regression.json` artifact; CI does not rewrite this file.
+
+### Trigger strategy
+
+`workflow_dispatch` plus a weekly schedule (Mondays at 05:31 UTC). A `release-fast` build and three GUI launches are too slow and too noisy to run on every pull request, and a non-required check on every PR trains reviewers to ignore it. The standalone startup benchmark keeps its blocking `--fail-over` gate; this workflow is a separate, non-blocking regression and never passes that gate.
+
+### Reproduce locally
+
+```sh
+python script/startup-benchmark-windows.py --config script/memory-regression.json --dry-run
+python script/startup-benchmark-windows.py --binary D:/cargo-target/release-fast/IDE.exe --config script/memory-regression.json --runs 3 --output regression.json
+```
+
+The command is Windows-only because it measures the process tree through PowerShell. The dry run prints the pinned fixture, the operations and the thresholds without launching the editor.
