@@ -406,6 +406,9 @@ pub struct TurnUsage {
 const MAX_RETAINED_ITEMS: usize = 12;
 const MAX_SUMMARY_CHARS: usize = 120;
 const MAX_ACTIVE_FILES: usize = 40;
+const MAX_COMPACT_INSTRUCTIONS_CHARS: usize = 900;
+const MAX_COMPACT_DIGEST_CHARS: usize = 400;
+const MAX_COMPACT_TASK_CHARS: usize = 160;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ContextSnapshot {
@@ -436,6 +439,12 @@ impl ContextSnapshot {
         Some(self.tokens? as f64 / self.window.filter(|window| *window > 0)? as f64)
     }
 
+    /// The recorded threshold, validated so it can drive a progress marker.
+    pub fn trigger_fraction(&self) -> Option<f32> {
+        let fraction = self.trigger_fraction?;
+        (fraction.is_finite() && fraction > 0.0 && fraction <= 1.0).then_some(fraction)
+    }
+
     /// A snapshot without detail fields, kept so a timeline still shows that a
     /// compaction happened without growing metadata without bound.
     pub fn to_tombstone(self) -> Self {
@@ -460,6 +469,117 @@ pub fn bounded_snapshot(mut snapshot: ContextSnapshot) -> ContextSnapshot {
     }
     snapshot.active_files.truncate(MAX_ACTIVE_FILES);
     snapshot
+}
+
+pub fn compact_mode_for(mode: AutoCompactMode) -> CompactMode {
+    match mode {
+        AutoCompactMode::Conservative => CompactMode::Conservative,
+        AutoCompactMode::Balanced => CompactMode::Balanced,
+        AutoCompactMode::Aggressive => CompactMode::Aggressive,
+        AutoCompactMode::Custom => CompactMode::Custom,
+    }
+}
+
+pub fn compact_mode_trigger_fraction(mode: AutoCompactMode) -> Option<f32> {
+    match mode {
+        AutoCompactMode::Conservative => Some(0.85),
+        AutoCompactMode::Balanced => Some(0.75),
+        AutoCompactMode::Aggressive => Some(0.5),
+        AutoCompactMode::Custom => None,
+    }
+}
+
+/// IDE state the agent cannot reconstruct from its own transcript. It is turned
+/// into `/compact` instructions and into retained items for the snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompactionContext {
+    pub active_files: Vec<String>,
+    pub task: Option<String>,
+    pub diagnostics: Option<usize>,
+    pub repo_digest: Option<String>,
+    pub branch: Option<String>,
+}
+
+impl CompactionContext {
+    pub fn with_digest(mut self, digest: String) -> Self {
+        self.repo_digest = Some(digest);
+        self
+    }
+
+    pub fn instructions(&self) -> String {
+        let mut lines =
+            vec![t!("Keep this summary focused on the work still in progress.").to_string()];
+        if !self.active_files.is_empty() {
+            let files: Vec<String> = self
+                .active_files
+                .iter()
+                .take(12)
+                .map(|file| clip_chars(file, 80))
+                .collect();
+            lines.push(t!("Open files: {files}", files = files.join(", ")).to_string());
+        }
+        if let Some(task) = self
+            .task
+            .as_ref()
+            .map(|task| clip_chars(&agent_harness::view::single_line(task), MAX_COMPACT_TASK_CHARS))
+            .filter(|task| !task.is_empty())
+        {
+            lines.push(t!("Current task: {task}", task = task).to_string());
+        }
+        if let Some(count) = self.diagnostics.filter(|count| *count > 0) {
+            lines.push(t!("Open diagnostics: {count}", count = count).to_string());
+        }
+        if let Some(digest) = self
+            .repo_digest
+            .as_ref()
+            .map(|digest| clip_chars(digest, MAX_COMPACT_DIGEST_CHARS))
+            .filter(|digest| !digest.is_empty())
+        {
+            lines.push(t!("Repository map digest: {digest}", digest = digest).to_string());
+        }
+        lines.push(t!("Summarize decisions and code state; do not answer the task.").to_string());
+        clip_chars(&lines.join("\n"), MAX_COMPACT_INSTRUCTIONS_CHARS)
+    }
+
+    pub fn retained_items(&self) -> Vec<RetainedItem> {
+        let mut items = Vec::new();
+        if let Some(task) = self
+            .task
+            .as_ref()
+            .map(|task| clip_chars(&agent_harness::view::single_line(task), MAX_SUMMARY_CHARS))
+            .filter(|task| !task.is_empty())
+        {
+            items.push(RetainedItem {
+                kind: RetainedKind::Task,
+                summary: task,
+            });
+        }
+        if let Some(count) = self.diagnostics.filter(|count| *count > 0) {
+            items.push(RetainedItem {
+                kind: RetainedKind::Diagnostic,
+                summary: t!("{count} diagnostics", count = count).to_string(),
+            });
+        }
+        if let Some(digest) = self
+            .repo_digest
+            .as_ref()
+            .map(|digest| clip_chars(&agent_harness::view::single_line(digest), MAX_SUMMARY_CHARS))
+            .filter(|digest| !digest.is_empty())
+        {
+            items.push(RetainedItem {
+                kind: RetainedKind::RepoMapDigest,
+                summary: digest,
+            });
+        }
+        for file in self.active_files.iter().take(8) {
+            items.push(RetainedItem {
+                kind: RetainedKind::Other,
+                summary: clip_chars(file, MAX_SUMMARY_CHARS),
+            });
+        }
+        items.truncate(MAX_RETAINED_ITEMS);
+        items
+    }
 }
 
 const MAX_SNAPSHOTS_PER_SESSION: usize = 8;
@@ -1240,6 +1360,7 @@ pub struct AgentSession {
     working: bool,
     compacting: bool,
     pending_retained: Vec<RetainedItem>,
+    compaction_context: CompactionContext,
     background_tasks: Vec<BackgroundTask>,
     known_tasks: HashMap<String, BackgroundTask>,
     run: Option<ActiveRun>,
@@ -1326,6 +1447,7 @@ impl AgentSession {
             working: false,
             compacting: false,
             pending_retained: Vec::new(),
+            compaction_context: CompactionContext::default(),
             background_tasks: Vec::new(),
             known_tasks: HashMap::default(),
             run: None,
@@ -1513,6 +1635,55 @@ impl AgentSession {
         self.save_metadata(cx);
         self.push_notice(n!("Context snapshot saved.").into(), false, cx);
         cx.notify();
+    }
+
+    /// The IDE context to attach to the next compaction, whether it is started
+    /// here or by the agent itself.
+    pub fn set_compaction_context(&mut self, context: CompactionContext) {
+        self.compaction_context = context;
+    }
+
+    /// Sends a manual compaction through the ordinary prompt path so every
+    /// harness receives its own `/compact` handling.
+    pub fn compact_now(
+        &mut self,
+        instructions: String,
+        context: CompactionContext,
+        cx: &mut Context<Self>,
+    ) {
+        self.compaction_context = context;
+        let typed = clip_chars(
+            &agent_harness::view::single_line(instructions.trim()),
+            MAX_SUMMARY_CHARS,
+        );
+        let mut retained = self.compaction_context.retained_items();
+        if !typed.is_empty() {
+            retained.insert(
+                0,
+                RetainedItem {
+                    kind: RetainedKind::Task,
+                    summary: typed.clone(),
+                },
+            );
+        }
+        retained.append(&mut self.pending_retained);
+        retained.truncate(MAX_RETAINED_ITEMS);
+        self.pending_retained = retained;
+        // Codex rejects arguments to `/compact`; its snapshot still records the
+        // instructions and IDE context as retained items.
+        let text = if self.metadata.kind == AgentKind::Codex || typed.is_empty() {
+            "/compact".to_string()
+        } else {
+            format!("/compact {}", agent_harness::view::single_line(instructions.trim()))
+        };
+        self.send_message(
+            Prompt {
+                text,
+                title_hint: Some(t!("Compact context").to_string()),
+                ..Default::default()
+            },
+            cx,
+        );
     }
 
     /// Model and effort are launch flags: a change takes effect by resuming in a new process.
@@ -2637,19 +2808,19 @@ impl AgentSession {
                 if active {
                     self.resume_working();
                     let settings = AgentChatSettings::get_global(cx);
+                    let mode = settings.auto_compact_mode;
                     let snapshot = self.metadata.context.get_or_insert_default();
-                    snapshot.compact_mode = Some(match settings.auto_compact_mode {
-                        AutoCompactMode::Conservative => CompactMode::Conservative,
-                        AutoCompactMode::Balanced => CompactMode::Balanced,
-                        AutoCompactMode::Aggressive => CompactMode::Aggressive,
-                        AutoCompactMode::Custom => CompactMode::Custom,
-                    });
-                    snapshot.trigger_fraction = match settings.auto_compact_mode {
-                        AutoCompactMode::Conservative => Some(0.85_f32),
-                        AutoCompactMode::Balanced => Some(0.75_f32),
-                        AutoCompactMode::Aggressive => Some(0.5_f32),
-                        AutoCompactMode::Custom => None,
-                    };
+                    snapshot.compact_mode = Some(compact_mode_for(mode));
+                    snapshot.trigger_fraction = compact_mode_trigger_fraction(mode);
+                    snapshot.active_files = self.compaction_context.active_files.clone();
+                    snapshot.branch = self
+                        .compaction_context
+                        .branch
+                        .clone()
+                        .or_else(|| self.metadata.branch.clone());
+                    if self.pending_retained.is_empty() {
+                        self.pending_retained = self.compaction_context.retained_items();
+                    }
                 }
                 self.compacting = active;
             }
@@ -6073,6 +6244,78 @@ pub(crate) mod tests {
                 cx,
             );
             assert!(!session.is_compacting());
+        });
+    }
+
+    #[gpui::test]
+    async fn compact_now_sends_a_command_and_records_the_instructions(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+        });
+        session.update(cx, |session, cx| {
+            session.compact_now(
+                "keep the redirect fix\nabout the retry path".into(),
+                CompactionContext {
+                    task: Some("fix the retry loop".into()),
+                    diagnostics: Some(2),
+                    ..Default::default()
+                },
+                cx,
+            );
+            let text = match session.entries().last() {
+                Some(Entry::User { text, .. }) => text.to_string(),
+                _ => String::new(),
+            };
+            assert!(text.starts_with("/compact keep the redirect fix"), "{text}");
+            assert!(!text.contains('\n'), "the command stays on one line");
+            let kind = session.pending_retained.first().map(|item| item.kind);
+            assert_eq!(kind, Some(RetainedKind::Task));
+            assert_eq!(
+                session.pending_retained.first().map(|item| item.summary.as_str()),
+                Some("keep the redirect fix about the retry path")
+            );
+            assert!(
+                session.pending_retained.iter().any(|item| item.kind == RetainedKind::Diagnostic)
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn automatic_compaction_retains_the_ide_context(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+        });
+        session.update(cx, |session, cx| {
+            session.set_compaction_context(CompactionContext {
+                active_files: vec!["src/main.rs".into()],
+                task: Some("finish the export".into()),
+                branch: Some("feature".into()),
+                ..Default::default()
+            });
+            session.apply_event(AgentEvent::Compacting { active: true }, cx);
+            assert!(
+                session.pending_retained.iter().any(|item| item.summary == "finish the export")
+            );
+            let snapshot = session.metadata.context.as_ref().expect("context is recorded");
+            assert_eq!(snapshot.active_files, ["src/main.rs"]);
+            assert_eq!(snapshot.branch.as_deref(), Some("feature"));
+            assert_eq!(snapshot.trigger_fraction(), Some(0.75));
+            session.apply_event(
+                AgentEvent::Compacted {
+                    tokens: Some(400),
+                    manual: false,
+                },
+                cx,
+            );
+            let compacted = session.metadata.context.as_ref().expect("context is recorded");
+            assert!(!compacted.manual);
+            assert!(
+                compacted.retained.iter().any(|item| item.summary == "finish the export")
+            );
         });
     }
 

@@ -1,15 +1,18 @@
 use crate::{
-    AgentKind,
+    AgentChatSettings, AgentKind,
     chat_style::{accent, hairline, popover_card, selected_row, text_faint, ui, wash},
-    session::{AgentStore, ContextSnapshot},
+    session::{
+        AgentSession, AgentStore, ContextSnapshot, RetainedKind, compact_mode_trigger_fraction,
+    },
 };
 use agent_harness::usage::UsageWindow;
 use gpui::{
     AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    FontWeight, Hsla, IntoElement, ParentElement, PathBuilder, Render, SharedString, Styled,
-    Subscription, Window, canvas, div, point, px, relative,
+    FontWeight, Hsla, IntoElement, ParentElement, PathBuilder, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, canvas, div, point, px, relative,
 };
 use i18n::t;
+use settings::{AutoCompactMode, Settings as _};
 use theme::ActiveTheme as _;
 use ui::prelude::*;
 
@@ -21,6 +24,12 @@ const USAGE_LABEL_WIDTH: f32 = 52.0;
 const USAGE_BAR_WIDTH: f32 = 88.0;
 const USAGE_PERCENT_WIDTH: f32 = 34.0;
 const USAGE_CARD_WIDTH: f32 = 350.0;
+const CONTEXT_CARD_WIDTH: f32 = 380.0;
+const CONTEXT_BODY_MAX_HEIGHT: f32 = 480.0;
+const CONTEXT_TREND_HEIGHT: f32 = 28.0;
+const CONTEXT_TREND_SAMPLES: usize = 12;
+const CONTEXT_HISTORY_ENTRIES: usize = 8;
+const CONTEXT_HISTORY_RETAINED: usize = 4;
 const CARD_INSET: f32 = 4.0;
 const MENU_ITEM_RADIUS: f32 = 7.0;
 
@@ -180,6 +189,256 @@ pub(crate) fn context_details(context: Option<ContextSnapshot>) -> String {
     }
 }
 
+pub(crate) fn context_usage_fraction(snapshot: &ContextSnapshot) -> Option<f32> {
+    snapshot
+        .fraction()
+        .map(|fraction| fraction.clamp(0.0, 1.0) as f32)
+}
+
+pub(crate) fn context_threshold_fraction(
+    snapshot: &ContextSnapshot,
+    mode: AutoCompactMode,
+) -> Option<f32> {
+    snapshot
+        .trigger_fraction()
+        .or_else(|| compact_mode_trigger_fraction(mode))
+}
+
+pub(crate) fn recent_token_samples(
+    current: Option<u64>,
+    snapshots: &[ContextSnapshot],
+) -> Vec<u64> {
+    let mut samples: Vec<u64> = snapshots.iter().filter_map(|snapshot| snapshot.tokens).collect();
+    samples.extend(current);
+    if samples.len() > CONTEXT_TREND_SAMPLES {
+        samples.drain(..samples.len() - CONTEXT_TREND_SAMPLES);
+    }
+    samples
+}
+
+fn retained_kind_label(kind: RetainedKind) -> SharedString {
+    match kind {
+        RetainedKind::Task => t!("Task"),
+        RetainedKind::CodeEdit => t!("Code edit"),
+        RetainedKind::Diagnostic => t!("Diagnostic"),
+        RetainedKind::RecentTurn => t!("Recent turn"),
+        RetainedKind::ToolOutput => t!("Tool output"),
+        RetainedKind::RepoMapDigest => t!("Repo map digest"),
+        RetainedKind::Other => t!("Other"),
+    }
+}
+
+fn captured_at_label(captured_at: i64) -> String {
+    let time = chrono::DateTime::from_timestamp(captured_at, 0)
+        .map(|date| date.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| "--".to_string());
+    t!("Captured {time}", time = time).to_string()
+}
+
+fn context_usage_bar(snapshot: &ContextSnapshot, mode: AutoCompactMode, cx: &App) -> AnyElement {
+    let fraction = context_usage_fraction(snapshot);
+    let threshold = context_threshold_fraction(snapshot, mode);
+    let level = fraction.map(|fraction| {
+        if fraction >= CONTEXT_DANGER {
+            UsageLevel::Critical
+        } else if fraction >= CONTEXT_WARNING {
+            UsageLevel::Warn
+        } else {
+            UsageLevel::Normal
+        }
+    });
+    let resolved = level.unwrap_or(UsageLevel::Normal);
+    let color = usage_color(resolved, cx);
+    let percent = fraction
+        .map(|fraction| format!("{}%", (fraction * 100.0).round() as u32))
+        .unwrap_or_else(|| "–".to_string());
+    h_flex()
+        .gap(px(8.))
+        .py(px(2.))
+        .text_size(ui(11.))
+        .child(
+            div()
+                .w(px(USAGE_LABEL_WIDTH))
+                .flex_none()
+                .text_color(cx.theme().colors().text_muted)
+                .child(t!("Used")),
+        )
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .h(px(8.))
+                .rounded_full()
+                .bg(wash(0.08, cx))
+                .when_some(fraction, |this, fraction| {
+                    this.child(
+                        div()
+                            .h_full()
+                            .w(relative(fraction.max(0.015)))
+                            .rounded_full()
+                            .bg(color.opacity(0.85)),
+                    )
+                })
+                .when_some(threshold, |this, threshold| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .top(px(-2.))
+                            .bottom(px(-2.))
+                            .left(relative(threshold.clamp(0.0, 1.0)))
+                            .w(px(2.))
+                            .rounded_full()
+                            .bg(cx.theme().status().warning),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .w(px(34.))
+                .flex_none()
+                .text_right()
+                .text_color(usage_text_color(resolved, cx))
+                .child(percent),
+        )
+        .into_any_element()
+}
+
+fn context_trend(tokens: &[u64], window: Option<u64>, cx: &App) -> AnyElement {
+    if tokens.len() < 2 {
+        return div()
+            .text_size(ui(11.))
+            .text_color(text_faint(cx))
+            .child(t!("Not enough snapshots for a trend yet"))
+            .into_any_element();
+    }
+    let samples = tokens.to_vec();
+    let ceiling = window
+        .filter(|window| *window > 0)
+        .unwrap_or_else(|| samples.iter().copied().max().unwrap_or(1).max(1));
+    let color = accent(cx);
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let count = samples.len();
+            let width = f32::from(bounds.size.width);
+            let height = f32::from(bounds.size.height);
+            let mut path = PathBuilder::stroke(px(1.5));
+            for (index, tokens) in samples.iter().enumerate() {
+                let used = (*tokens as f32 / ceiling as f32).clamp(0.0, 1.0);
+                let point = point(
+                    bounds.origin.x + px(width * index as f32 / (count - 1) as f32),
+                    bounds.origin.y + px(height * (1.0 - used)),
+                );
+                if index == 0 {
+                    path.move_to(point);
+                } else {
+                    path.line_to(point);
+                }
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w_full()
+    .h(px(CONTEXT_TREND_HEIGHT))
+    .into_any_element()
+}
+
+fn context_history_entry(snapshot: &ContextSnapshot, cx: &App) -> AnyElement {
+    let colors = cx.theme().colors();
+    let title: SharedString = if snapshot.before_tokens.is_some() {
+        if snapshot.manual {
+            t!("Manual compaction")
+        } else {
+            t!("Automatic compaction")
+        }
+    } else {
+        t!("Context snapshot")
+    };
+    let mut entry = v_flex()
+        .debug_selector(|| "context-history-entry".into())
+        .gap(px(2.))
+        .rounded(px(6.))
+        .bg(wash(0.04, cx))
+        .p(px(6.))
+        .child(
+            div()
+                .text_size(ui(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(colors.text)
+                .child(title)
+                .child(" · ")
+                .child(captured_at_label(snapshot.captured_at)),
+        );
+    if snapshot.is_tombstone() {
+        let label = if snapshot.before_tokens.is_some() {
+            t!("Compacted here")
+        } else {
+            t!("Snapshot recorded here")
+        };
+        return entry
+            .child(
+                div()
+                    .text_size(ui(10.5))
+                    .text_color(colors.text_muted)
+                    .child(label),
+            )
+            .into_any_element();
+    }
+    if let Some(before) = snapshot.before_tokens {
+        entry = entry.child(
+            div()
+                .text_size(ui(10.5))
+                .text_color(colors.text_muted)
+                .child(t!("Before: {tokens} tokens", tokens = with_separators(before))),
+        );
+    }
+    if let Some(tokens) = snapshot.tokens {
+        entry = entry.child(
+            div()
+                .text_size(ui(10.5))
+                .text_color(colors.text_muted)
+                .child(t!("Now: {tokens} tokens", tokens = with_separators(tokens))),
+        );
+    }
+    if !snapshot.retained.is_empty() {
+        entry = entry.child(
+            div()
+                .text_size(ui(10.5))
+                .text_color(colors.text_muted)
+                .child(t!("Kept")),
+        );
+        for item in snapshot.retained.iter().take(CONTEXT_HISTORY_RETAINED) {
+            entry = entry.child(
+                div()
+                    .text_size(ui(10.5))
+                    .text_color(colors.text)
+                    .child(retained_kind_label(item.kind))
+                    .child(": ")
+                    .child(item.summary.clone()),
+            );
+        }
+    }
+    entry = entry.child(
+        div()
+            .text_size(ui(10.5))
+            .text_color(colors.text_muted)
+            .child(t!("{count} active files", count = snapshot.active_files.len())),
+    );
+    if let Some(branch) = snapshot.branch.as_ref() {
+        entry = entry.child(
+            div()
+                .text_size(ui(10.5))
+                .text_color(colors.text_muted)
+                .child(t!("Branch"))
+                .child(": ")
+                .child(branch.clone()),
+        );
+    }
+    entry.into_any_element()
+}
+
 fn tracked_upper(label: &str) -> String {
     let mut tracked = String::with_capacity(label.len() * 2);
     for (index, character) in label.to_uppercase().chars().enumerate() {
@@ -300,16 +559,38 @@ fn resets_in(resets_at: chrono::DateTime<chrono::Utc>) -> Option<String> {
 }
 
 pub struct ContextCard {
-    details: String,
+    context: Option<ContextSnapshot>,
+    snapshots: Vec<ContextSnapshot>,
+    session: Option<Entity<AgentSession>>,
     focus_handle: FocusHandle,
+    _subscription: Option<Subscription>,
 }
 
 impl ContextCard {
-    pub fn new(context: Option<ContextSnapshot>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        context: Option<ContextSnapshot>,
+        snapshots: Vec<ContextSnapshot>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
-            details: context_details(context),
+            context,
+            snapshots,
+            session: None,
             focus_handle: cx.focus_handle(),
+            _subscription: None,
         }
+    }
+
+    /// A card opened from a chat observes its session, so the usage bar and the
+    /// history keep up with new measurements while the popover is open.
+    pub fn with_session(session: Entity<AgentSession>, cx: &mut Context<Self>) -> Self {
+        let context = session.read(cx).context();
+        let snapshots = session.read(cx).metadata().snapshots.clone();
+        let subscription = cx.observe(&session, |_, _, cx| cx.notify());
+        let mut card = Self::new(context, snapshots, cx);
+        card.session = Some(session);
+        card._subscription = Some(subscription);
+        card
     }
 }
 
@@ -323,24 +604,89 @@ impl Focusable for ContextCard {
 
 impl Render for ContextCard {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (context, snapshots) = match self.session.as_ref() {
+            Some(session) => {
+                let session = session.read(cx);
+                (session.context(), session.metadata().snapshots.clone())
+            }
+            None => (self.context.clone(), self.snapshots.clone()),
+        };
+        let context = context.unwrap_or_default();
+        let snapshots = &snapshots;
+        let mode = AgentChatSettings::get_global(cx).auto_compact_mode;
+        let details = context_details(Some(context.clone()));
+        let samples = recent_token_samples(context.tokens, snapshots);
+        let history: Vec<&ContextSnapshot> = snapshots
+            .iter()
+            .rev()
+            .take(CONTEXT_HISTORY_ENTRIES)
+            .collect();
+        let threshold = context_threshold_fraction(&context, mode);
         popover_card(cx)
             .key_context("menu")
             .track_focus(&self.focus_handle)
+            .w(px(CONTEXT_CARD_WIDTH))
             .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
             .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
             .child(menu_heading(&t!("Context window"), cx))
             .child(
-                div()
+                v_flex()
                     .px(px(8.))
                     .pb(px(6.))
-                    .text_size(px(12.))
-                    .line_height(px(19.))
-                    .whitespace_nowrap()
-                    .text_color(cx.theme().colors().text_muted)
+                    .gap(px(4.))
+                    .id("context-card-body")
+                    .max_h(px(CONTEXT_BODY_MAX_HEIGHT))
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(19.))
+                            .whitespace_nowrap()
+                            .text_color(cx.theme().colors().text_muted)
+                            .children(
+                                details
+                                    .lines()
+                                    .map(|line| div().child(SharedString::from(line.to_string()))),
+                            ),
+                    )
+                    .child(context_usage_bar(&context, mode, cx))
+                    .when_some(threshold, |this, threshold| {
+                        this.child(
+                            div()
+                                .text_size(ui(10.5))
+                                .text_color(text_faint(cx))
+                                .child(t!(
+                                    "Marker: auto-compact threshold at {percent}%",
+                                    percent = (threshold * 100.0).round() as u32
+                                )),
+                        )
+                    })
+                    .child(menu_heading(&t!("Token trend"), cx))
+                    .child(context_trend(&samples, context.window, cx))
+                    .child(menu_heading(&t!("Compaction history"), cx))
+                    .when(history.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .text_size(ui(11.))
+                                .text_color(text_faint(cx))
+                                .child(t!("No snapshots recorded yet.")),
+                        )
+                    })
                     .children(
-                        self.details
-                            .lines()
-                            .map(|line| div().child(SharedString::from(line.to_string()))),
+                        history
+                            .into_iter()
+                            .map(|snapshot| context_history_entry(snapshot, cx)),
+                    )
+                    .child(
+                        div()
+                            .pt(px(2.))
+                            .text_size(ui(10.5))
+                            .line_height(px(15.))
+                            .text_color(text_faint(cx))
+                            .debug_selector(|| "context-analytics-note".into())
+                            .child(t!(
+                                "Snapshot analytics only; full message text is not stored here."
+                            )),
                     ),
             )
     }
@@ -563,11 +909,41 @@ impl UsageCard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::RetainedItem;
     use gpui::{TestAppContext, VisualTestContext};
     use ui::{PopoverMenu, PopoverMenuHandle};
 
     struct Host {
         card: PopoverMenuHandle<ContextCard>,
+    }
+
+    struct HistoryHost {
+        card: PopoverMenuHandle<ContextCard>,
+        snapshots: Vec<ContextSnapshot>,
+    }
+
+    impl Render for HistoryHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            h_flex().size_full().items_start().child(
+                div().debug_selector(|| "history-chip".into()).child(
+                    PopoverMenu::new("context-history")
+                        .with_handle(self.card.clone())
+                        .trigger(Button::new("history-trigger", "History"))
+                        .menu({
+                            let snapshots = self.snapshots.clone();
+                            move |_, cx| {
+                                Some(cx.new(|cx| {
+                                    ContextCard::new(
+                                        snapshots.first().cloned(),
+                                        snapshots.clone(),
+                                        cx,
+                                    )
+                                }))
+                            }
+                        }),
+                ),
+            )
+        }
     }
 
     impl Render for Host {
@@ -580,7 +956,9 @@ mod tests {
                         PopoverMenu::new("context")
                             .with_handle(self.card.clone())
                             .trigger(Button::new("context-trigger", "Context"))
-                            .menu(|_, cx| Some(cx.new(|cx| ContextCard::new(None, cx)))),
+                            .menu(|_, cx| {
+                                Some(cx.new(|cx| ContextCard::new(None, Vec::new(), cx)))
+                            }),
                     ),
                 )
                 .child(div().w(px(600.)))
@@ -644,6 +1022,97 @@ mod tests {
                 ..Default::default()
             })),
             "5,417 / 1,048,576 tokens\n1,043,159 tokens remaining"
+        );
+    }
+
+    #[test]
+    fn threshold_marker_uses_the_recorded_fraction_or_the_mode_default() {
+        let balanced = ContextSnapshot::default();
+        assert_eq!(
+            context_threshold_fraction(&balanced, AutoCompactMode::Balanced),
+            Some(0.75)
+        );
+        assert_eq!(
+            context_threshold_fraction(&balanced, AutoCompactMode::Aggressive),
+            Some(0.5)
+        );
+        assert_eq!(
+            context_threshold_fraction(&balanced, AutoCompactMode::Custom),
+            None
+        );
+        let recorded = ContextSnapshot {
+            trigger_fraction: Some(0.62),
+            ..Default::default()
+        };
+        assert_eq!(
+            context_threshold_fraction(&recorded, AutoCompactMode::Conservative),
+            Some(0.62)
+        );
+        let invalid = ContextSnapshot {
+            trigger_fraction: Some(1.5),
+            ..Default::default()
+        };
+        assert_eq!(invalid.trigger_fraction(), None);
+        assert_eq!(
+            context_threshold_fraction(&invalid, AutoCompactMode::Conservative),
+            Some(0.85)
+        );
+    }
+
+    #[test]
+    fn trend_keeps_the_newest_twelve_measurements() {
+        let snapshots: Vec<ContextSnapshot> = (0..20)
+            .map(|index| ContextSnapshot {
+                tokens: Some(index),
+                ..Default::default()
+            })
+            .collect();
+        let samples = recent_token_samples(Some(99), &snapshots);
+        assert_eq!(samples.len(), CONTEXT_TREND_SAMPLES);
+        assert_eq!(samples.last(), Some(&99));
+        assert_eq!(samples.first(), Some(&9));
+    }
+
+    #[gpui::test]
+    fn context_card_shows_history_and_the_analytics_note(cx: &mut TestAppContext) {
+        cx.update(workspace::AppState::test);
+        let snapshot = ContextSnapshot {
+            tokens: Some(600),
+            window: Some(1000),
+            trigger_fraction: Some(0.75),
+            manual: true,
+            before_tokens: Some(900),
+            retained: vec![RetainedItem {
+                kind: RetainedKind::Task,
+                summary: "keep the redirect".into(),
+            }],
+            active_files: vec!["src/main.rs".into()],
+            branch: Some("main".into()),
+            captured_at: 1_700_000_000,
+            ..Default::default()
+        };
+        let card = PopoverMenuHandle::default();
+        let window = cx.add_window({
+            let card = card.clone();
+            let snapshots = vec![snapshot];
+            move |_, _| HistoryHost { card, snapshots }
+        });
+        let cx = &mut VisualTestContext::from_window(*window, cx);
+        cx.run_until_parked();
+        let chip = cx
+            .debug_bounds("history-chip")
+            .expect("chip is drawn")
+            .center();
+        cx.simulate_click(chip, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(card.is_deployed());
+        assert!(
+            cx.debug_bounds("context-history-entry").is_some(),
+            "history entry is drawn"
+        );
+        assert!(
+            cx.debug_bounds("context-analytics-note").is_some(),
+            "analytics note is drawn"
         );
     }
 }

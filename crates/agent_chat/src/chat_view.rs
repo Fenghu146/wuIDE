@@ -26,8 +26,8 @@ use crate::{
     },
     model_picker::{ModelPicker, Selection, agent_icon},
     session::{
-        AgentSession, AgentStore, CompareColumn, Entry, PendingQuestion, Prompt, ToolEntry,
-        ToolStatus,
+        AgentSession, AgentStore, CompareColumn, CompactionContext, Entry, PendingQuestion, Prompt,
+        ToolEntry, ToolStatus,
     },
     slash_commands::{
         CommandToken, ContextCommand, ExtensionCommandCall, app_command_for_text,
@@ -777,6 +777,49 @@ impl ChatView {
         crate::session::display_title(&self.session.read(cx).metadata().title)
     }
 
+    pub(super) fn active_open_files(&self, cx: &App) -> Vec<String> {
+        self.project
+            .read(cx)
+            .opened_buffers(cx)
+            .iter()
+            .filter_map(|buffer| {
+                buffer
+                    .read(cx)
+                    .file()
+                    .map(|file| file.path().to_string())
+            })
+            .take(40)
+            .collect()
+    }
+
+    /// Context the agent cannot rebuild from its transcript: the files the user
+    /// has open, the task being worked on and the current diagnostic count.
+    fn compaction_context(&self, cx: &App) -> CompactionContext {
+        let session = self.session.read(cx);
+        let task = session
+            .entries()
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                Entry::User { text, .. } if !text.trim().is_empty() => Some(text.to_string()),
+                _ => None,
+            })
+            .or_else(|| {
+                let title = session.metadata().title.as_str();
+                (!title.is_empty()).then(|| title.to_string())
+            });
+        let branch = session.metadata().branch.clone();
+        let project = self.project.read(cx);
+        let diagnostics = project.diagnostic_summary(false, cx);
+        CompactionContext {
+            active_files: self.active_open_files(cx),
+            task,
+            diagnostics: Some(diagnostics.error_count + diagnostics.warning_count),
+            repo_digest: None,
+            branch,
+        }
+    }
+
     fn send(&mut self, _: &Send, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).text(cx);
         if self.session.read(cx).is_deleted() || self.staging_count > 0 {
@@ -834,8 +877,15 @@ impl ChatView {
             self.save_queued_edit(prompt, window, cx);
             return;
         }
-        self.session
-            .update(cx, |session, cx| session.send_message(prompt, cx));
+        let mut context = self.compaction_context(cx);
+        context.task = prompt
+            .title_hint
+            .clone()
+            .or_else(|| (!prompt.text.trim().is_empty()).then(|| prompt.text.clone()));
+        self.session.update(cx, |session, cx| {
+            session.set_compaction_context(context);
+            session.send_message(prompt, cx);
+        });
         self.glide_to_bottom(cx);
     }
 
