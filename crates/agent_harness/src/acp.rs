@@ -52,7 +52,7 @@ const PI_THINKING_CONFIG_ID: &str = "thought_level";
 
 // Bump when the addendum text changes, so a file written by an older build is
 // recognizable. Pi reads it from the agent directory on every start.
-const PI_ADDENDUM_VERSION: u32 = 6;
+const PI_ADDENDUM_VERSION: u32 = 7;
 
 const GIT_IDENTITY_VARIABLES: [&str; 4] = [
     "GIT_AUTHOR_NAME",
@@ -627,6 +627,11 @@ time it starts you.
   moment: Wu refreshes the snapshot on the first call. If no snapshot exists
   yet, ask the user to open the Problems panel so the IDE can write one, then
   call it again.
+- To locate text, call `search`. It scans the working tree, including files that
+  are not tracked by git, and returns project-relative paths with line numbers.
+  It is a case-sensitive literal substring search, not a regex engine; narrow
+  it with `path` in a large repository or raise `limit` when results are cut
+  short. Prefer `repo_map` when you need structural context.
 - This file is shared by every project and every chat, so it holds no project or
   session state. Derive anything project-specific from the working directory.
 - Your `HOME` is a private sandbox (`pi-home`), not the user's real home. Tool
@@ -2833,6 +2838,7 @@ mod tests {
             "`AGENTS.md`",
             "`repo_map`",
             "`diagnostics`",
+            "`search`",
             "`GOPATH=$HOME/go`",
             "winget",
             "`--location`",
@@ -3005,7 +3011,7 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>();
-        assert_eq!(tools, ["repo_map", "symbols", "diagnostics"]);
+        assert_eq!(tools, ["repo_map", "symbols", "diagnostics", "search"]);
 
         // No snapshot in a fresh agent directory: the model must be told what to
         // do, not handed a protocol error it cannot act on.
