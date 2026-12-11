@@ -86,7 +86,7 @@
 
 - **Pi 的 Node 运行时**：Windows 使用入库的 `node.exe`；macOS / Linux 由 `script/fetch-node` 在打包时下载对应架构的官方 Node（`crates/wu/resources/agents/node` 被 `.gitignore` 忽略）并校验 SHA256，因此打包机需要能访问 `nodejs.org`。打包脚本在缺少 `node`、`dsh-acp` 或 `node_modules` 时都会失败，不再发出缺少智能体的包。
 - 仓库直接提交了 `crates/wu/resources/agents/` 下的运行时（`node_modules` 约 16k 个文件、`node.exe` 约 90MB）。这样做是因为打包脚本不做 `npm install`；如果要瘦身，需要先把“构建时下载/安装运行时”接进 `bundle-*` 与 CI，并重写 git 历史。
-- **DeepSeek** 需要 `DEEPSEEK_API_KEY`（或 `dsh-acp --api-key`）；当前通过环境变量传入，后续可在设置页补充输入框。
+- **DeepSeek** 的 API 密钥可在「设置 → 智能体」里填入（`agent_chat.deepseek_api_key`）；也继续支持 `DEEPSEEK_API_KEY` 环境变量与 `dsh-acp --api-key` 命令行参数。优先级为设置值 > 环境变量 > 命令行参数；新对话菜单会在缺少密钥时标注 DeepSeek 未就绪。
 - 若本机没有 Pi 配置，首次启动无法导入模型/凭据，需要在终端执行一次 `pi` 登录/配置，或用 cc-switch 写入一份。首次导入之后沙盒副本就是唯一来源：cc-switch 的后续切换不会自动生效，需要在「设置 → 智能体」点「从全局配置重新同步 Pi」手动拉取。
 - Pi 的隔离 `$HOME`（`Wu/agents/pi-home`）里存着 API 凭据和完整会话记录，现在目录是 `0700`、文件是 `0600`（`acp.rs` 的 `restrict_to_owner`）。在修复之前它跟 umask 走，默认是 `0755`/`0644`，同机其他用户可读。
 - **自动更新只校验完整性，不校验身份**：客户端比对的是 GitHub 为资产发布的 SHA-256 digest，能发现传输损坏，但不能证明文件是谁构建的。任何能向本仓库发 release 的人（token 泄露、CI 被投毒）都能把代码推到所有安装上。
