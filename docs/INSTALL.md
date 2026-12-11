@@ -25,6 +25,10 @@ shasum -a 256 IDE-aarch64.dmg
 
 3. Open WuIDE normally.
 
+> **Low Power Mode.** When macOS Low Power Mode is on, it caps CPU and GPU clocks, so all scrolling and animations in WuIDE can be slower. WuIDE shows a one-time hint when it detects this state.
+>
+> **低电量模式。** 开启 macOS 低电量模式时，系统会限制 CPU 和 GPU 频率，因此 WuIDE 中所有滚动和动画都可能变慢。检测到该状态时，WuIDE 会显示一次提示。
+
 #### Command line
 
 To open files and folders from Terminal with `ide`, choose **WuIDE → Install CLI** from the menu bar. It adds `ide` to `/usr/local/bin` and may ask for your password.
