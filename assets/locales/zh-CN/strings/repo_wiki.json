@@ -1,7 +1,10 @@
 {
+  "AGENTS.md draft ready for review; conventions verified": "AGENTS.md 草稿已生成，待审阅；项目约定已验证",
+  "AGENTS.md draft saved, but conventions could not be verified": "AGENTS.md 草稿已保存，但无法验证项目约定",
   "Copied {count} symbols as JSON": "已把 {count} 个符号复制为 JSON",
   "Create AGENTS.md": "创建 AGENTS.md",
   "Failed to create {path}: {error}": "创建 {path} 失败：{error}",
+  "Failed to read {path}: {error}": "读取 {path} 失败：{error}",
   "Locals": "局部变量",
   "Map: {files} files, built {age}": "地图：{files} 个文件，生成于{age}",
   "No project is open": "没有打开的项目",

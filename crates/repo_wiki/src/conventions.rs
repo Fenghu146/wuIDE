@@ -50,6 +50,92 @@ pub const AGENTS_TEMPLATE: &str = r#"# 项目约定（AGENTS.md）
 - （填写陷阱、不可触碰的区域、容易出错的地方）
 "#;
 
+/// Build systems recognized when drafting a project's conventions file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuildSystem {
+    Cargo,
+    CMake,
+    Make,
+    Node,
+}
+
+impl BuildSystem {
+    /// The build command suggested for this system.
+    pub fn build_command(self) -> &'static str {
+        match self {
+            Self::Cargo => "cargo check --workspace",
+            Self::CMake => "cmake -S . -B build && cmake --build build",
+            Self::Make => "make",
+            Self::Node => "npm run build",
+        }
+    }
+
+    /// The test command suggested for this system.
+    pub fn test_command(self) -> &'static str {
+        match self {
+            Self::Cargo => "cargo test --workspace",
+            Self::CMake => "ctest --test-dir build",
+            Self::Make => "make test",
+            Self::Node => "npm test",
+        }
+    }
+}
+
+/// Recognizes a build system from the file names at a project root.
+///
+/// A fixed priority keeps the suggestion deterministic for mixed repositories.
+pub fn detect_build_system(file_names: &[&str]) -> Option<BuildSystem> {
+    let has = |name: &str| file_names.contains(&name);
+    if has("Cargo.toml") {
+        Some(BuildSystem::Cargo)
+    } else if has("CMakeLists.txt") {
+        Some(BuildSystem::CMake)
+    } else if has("Makefile") || has("makefile") || has("GNUmakefile") {
+        Some(BuildSystem::Make)
+    } else if has("package.json") {
+        Some(BuildSystem::Node)
+    } else {
+        None
+    }
+}
+
+/// True when an existing AGENTS.md holds only the unfilled starter template.
+///
+/// A real conventions file never keeps the placeholder, so this is checked
+/// before a generated draft is allowed to replace the file.
+pub fn is_empty_template(content: &str) -> bool {
+    let trimmed = content.trim();
+    trimmed.is_empty()
+        || trimmed == AGENTS_TEMPLATE.trim()
+        || trimmed.contains("（描述主要模块及其职责）")
+}
+
+/// Fills the starter template with the repo map's top-level modules and the
+/// detected build commands.
+pub fn draft_agents_md(module_names: &[String], build_system: Option<BuildSystem>) -> String {
+    let mut draft = AGENTS_TEMPLATE.to_string();
+    if !module_names.is_empty() {
+        let modules = module_names
+            .iter()
+            .map(|name| format!("- `{name}`"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        draft = draft.replace("- （描述主要模块及其职责）", &modules);
+    }
+    if let Some(system) = build_system {
+        draft = draft
+            .replace(
+                "- 构建：cargo check -p <crate>",
+                &format!("- 构建：{}", system.build_command()),
+            )
+            .replace(
+                "- 测试：cargo test -p <crate>",
+                &format!("- 测试：{}", system.test_command()),
+            );
+    }
+    draft
+}
+
 /// Reads AGENTS.md from each project root plus the user-global file, in that
 /// order. Missing files are skipped.
 pub fn gather_conventions(project_roots: &[PathBuf]) -> Vec<ConventionsDoc> {
@@ -206,5 +292,50 @@ mod tests {
         // The template ships in the binary and is written as-is to disk.
         assert!(AGENTS_TEMPLATE.starts_with("# "));
         assert!(std::str::from_utf8(AGENTS_TEMPLATE.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn detects_build_system_by_priority() {
+        assert_eq!(
+            detect_build_system(&["Cargo.toml", "package.json"]),
+            Some(BuildSystem::Cargo)
+        );
+        assert_eq!(
+            detect_build_system(&["CMakeLists.txt", "Makefile"]),
+            Some(BuildSystem::CMake)
+        );
+        assert_eq!(
+            detect_build_system(&["GNUmakefile"]),
+            Some(BuildSystem::Make)
+        );
+        assert_eq!(
+            detect_build_system(&["package.json"]),
+            Some(BuildSystem::Node)
+        );
+        assert_eq!(detect_build_system(&["README.md"]), None);
+        assert_eq!(BuildSystem::Cargo.test_command(), "cargo test --workspace");
+    }
+
+    #[test]
+    fn detects_only_unfilled_agents_template() {
+        assert!(is_empty_template(""));
+        assert!(is_empty_template(AGENTS_TEMPLATE));
+        assert!(is_empty_template(
+            "## 项目结构\n- （描述主要模块及其职责）\n"
+        ));
+        assert!(!is_empty_template(
+            "# 项目约定\n- 构建：cargo check --workspace\n"
+        ));
+    }
+
+    #[test]
+    fn draft_fills_modules_and_build_commands() {
+        let module_names = vec!["crates".to_string(), "assets".to_string()];
+        let draft = draft_agents_md(&module_names, Some(BuildSystem::Cargo));
+        assert!(draft.contains("- `crates`"));
+        assert!(draft.contains("- `assets`"));
+        assert!(draft.contains("- 构建：cargo check --workspace"));
+        assert!(draft.contains("- 测试：cargo test --workspace"));
+        assert!(!draft.contains("（描述主要模块及其职责）"));
     }
 }
