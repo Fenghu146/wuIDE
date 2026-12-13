@@ -1,0 +1,427 @@
+//! File checkpoints for agent turns: what the worktree looked like before the
+//! agent could edit it, and how to put it back.
+//!
+//! A checkpoint is a git tree of the whole worktree, taken in a shadow
+//! repository that lives outside the project. The project's own git status,
+//! index and object database are never touched: the shadow repository only
+//! reads the files. Restoring a checkpoint writes every file back and removes
+//! the files that did not exist when it was taken.
+
+use anyhow::{Context as _, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    path::{Component, Path, PathBuf},
+};
+use time::OffsetDateTime;
+use util::command::new_command;
+
+/// Checkpoints kept for one session. Older turns are dropped.
+pub const MAX_CHECKPOINTS: usize = 10;
+
+/// What the worktree looked like before one agent turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCheckpoint {
+    /// The turn this checkpoint was taken before, counted from zero.
+    pub turn: usize,
+    /// Commit id in the shadow repository.
+    pub commit: String,
+    /// The worktree root the checkpoint was taken in.
+    pub root: PathBuf,
+    pub at: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RestoreReport {
+    /// Files written back from the checkpoint.
+    pub restored: usize,
+    /// Files deleted because they did not exist when the checkpoint was taken.
+    pub removed: usize,
+    /// Files that could not be put back, with the reason.
+    pub failed: Vec<(PathBuf, String)>,
+}
+
+/// Where shadow repositories live: outside every project, in WuIDE's data dir.
+pub fn store_root() -> PathBuf {
+    paths::data_dir().join("agent_checkpoints")
+}
+
+/// Records what `worktree` looks like now, before `turn` starts.
+pub async fn capture(
+    store: &Path,
+    worktree: &Path,
+    session_id: &str,
+    turn: usize,
+) -> Result<TurnCheckpoint> {
+    let root = find_worktree_root(worktree).with_context(|| {
+        format!(
+            "{} is not in a git worktree, so it cannot get a file checkpoint",
+            worktree.to_string_lossy()
+        )
+    })?;
+    let git_dir = shadow_git_dir(store, &root);
+    init_shadow_repo(&git_dir).await?;
+
+    // Stages the worktree as it is now, including untracked files, and honours
+    // the project's `.gitignore`.
+    run(&root, &git_dir, &["add", "--all"]).await?;
+    let tree = run(&root, &git_dir, &["write-tree"]).await?;
+    let commit = run(
+        &root,
+        &git_dir,
+        &["commit-tree", tree.trim(), "-m", "wu checkpoint"],
+    )
+    .await?;
+    let commit = commit.trim().to_string();
+    run(
+        &root,
+        &git_dir,
+        &["update-ref", &checkpoint_ref(session_id, turn), &commit],
+    )
+    .await?;
+
+    prune(&root, &git_dir, session_id).await;
+
+    Ok(TurnCheckpoint {
+        turn,
+        commit,
+        root,
+        at: OffsetDateTime::now_utc().unix_timestamp(),
+    })
+}
+
+/// Puts every file back the way it was when `checkpoint` was taken.
+pub async fn restore(store: &Path, checkpoint: &TurnCheckpoint) -> Result<RestoreReport> {
+    let root = &checkpoint.root;
+    let git_dir = shadow_git_dir(store, root);
+    if !git_dir.is_dir() {
+        bail!("no checkpoint store for {}", root.to_string_lossy());
+    }
+
+    let listed = run(
+        root,
+        &git_dir,
+        &[
+            "ls-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            &checkpoint.commit,
+        ],
+    )
+    .await?;
+    let snapshot: HashSet<PathBuf> = paths_from_git(&listed).into_iter().collect();
+
+    // The files the worktree has now: tracked ones plus untracked ones that git
+    // does not ignore.
+    let current = run_project(
+        root,
+        &["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+    )
+    .await?;
+
+    run(root, &git_dir, &["read-tree", &checkpoint.commit]).await?;
+    run(root, &git_dir, &["checkout-index", "-a", "-f"]).await?;
+
+    let mut report = RestoreReport {
+        restored: snapshot.len(),
+        ..RestoreReport::default()
+    };
+    for path in paths_from_git(&current) {
+        if snapshot.contains(&path) {
+            continue;
+        }
+        let Some(absolute) = safe_join(root, &path) else {
+            report.failed.push((path, "the path leaves the worktree".to_string()));
+            continue;
+        };
+        match std::fs::remove_file(&absolute) {
+            Ok(()) => report.removed += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => report.failed.push((path, error.to_string())),
+        }
+    }
+
+    Ok(report)
+}
+
+/// Returns the worktree that contains `start`, if there is one.
+pub fn find_worktree_root(start: &Path) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .find(|ancestor| matches!(ancestor.join(".git").try_exists(), Ok(true)))
+        .map(|ancestor| ancestor.to_path_buf())
+}
+
+/// Drops all but the newest [`MAX_CHECKPOINTS`] turns of one session.
+async fn prune(root: &Path, git_dir: &Path, session_id: &str) {
+    let prefix = format!("refs/checkpoints/{session_id}/");
+    let Ok(refs) = run(
+        root,
+        git_dir,
+        &["for-each-ref", "--format=%(refname)", &prefix],
+    )
+    .await
+    else {
+        return;
+    };
+
+    let mut turns: Vec<(usize, String)> = refs
+        .lines()
+        .filter_map(|line| {
+            let turn = line.rsplit('/').next()?.parse::<usize>().ok()?;
+            Some((turn, line.trim().to_string()))
+        })
+        .collect();
+    turns.sort_unstable();
+
+    let mut dropped_any = false;
+    for (_, reference) in turns.iter().rev().skip(MAX_CHECKPOINTS) {
+        if run(root, git_dir, &["update-ref", "-d", reference])
+            .await
+            .is_ok()
+        {
+            dropped_any = true;
+        }
+    }
+
+    if dropped_any {
+        // The refs are gone, so the objects are safe to drop.
+        let _ = run(root, git_dir, &["gc", "--quiet", "--prune=now"]).await;
+    }
+}
+
+fn checkpoint_ref(session_id: &str, turn: usize) -> String {
+    format!("refs/checkpoints/{session_id}/{turn}")
+}
+
+fn shadow_git_dir(store: &Path, root: &Path) -> PathBuf {
+    store.join(worktree_key(root)).join("repo.git")
+}
+
+/// A stable name for a worktree, so its shadow repository is reused across runs.
+fn worktree_key(root: &Path) -> String {
+    // FNV-1a: deterministic across runs and machines, unlike `DefaultHasher`.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in root.to_string_lossy().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+async fn init_shadow_repo(git_dir: &Path) -> Result<()> {
+    if git_dir.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = git_dir.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let mut command = new_command("git");
+    command
+        .arg("init")
+        .arg("--bare")
+        .arg("--quiet")
+        .arg(git_dir);
+    let output = command.output().await.context("creating the shadow repo")?;
+    if !output.status.success() {
+        bail!(
+            "git init failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+/// Runs git against the shadow repository, with the project as its worktree.
+async fn run(worktree: &Path, git_dir: &Path, args: &[&str]) -> Result<String> {
+    let mut command = new_command("git");
+    command
+        .arg("--git-dir")
+        .arg(git_dir)
+        .arg("--work-tree")
+        .arg(worktree)
+        .args(["-c", "user.name=WuIDE", "-c", "user.email=checkpoint@wuide.invalid"])
+        .args(["-c", "gc.auto=0"])
+        .args(args)
+        .current_dir(worktree);
+    let output = command
+        .output()
+        .await
+        .with_context(|| format!("running git {args:?}"))?;
+    if !output.status.success() {
+        bail!(
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Runs git against the project's own repository, read only.
+async fn run_project(worktree: &Path, args: &[&str]) -> Result<String> {
+    let mut command = new_command("git");
+    command.args(args).current_dir(worktree);
+    let output = command
+        .output()
+        .await
+        .with_context(|| format!("running git {args:?}"))?;
+    if !output.status.success() {
+        bail!(
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn paths_from_git(listed: &str) -> Vec<PathBuf> {
+    listed
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// Joins a repository-relative path, refusing anything that would leave the
+/// worktree.
+fn safe_join(root: &Path, path: &Path) -> Option<PathBuf> {
+    if path
+        .components()
+        .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(root.join(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a test helper that must finish before the assertions"
+    )]
+    fn git_output(directory: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args(["-c", "user.name=tests", "-c", "user.email=tests@example.com"])
+            .args(args)
+            .current_dir(directory)
+            .output()
+            .expect("git runs");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn git(directory: &Path, args: &[&str]) {
+        git_output(directory, args);
+    }
+
+    fn init_repo(directory: &Path) {
+        std::fs::create_dir_all(directory).unwrap();
+        git(directory, &["init", "--quiet"]);
+    }
+
+    fn written(directory: &Path, name: &str) -> Option<String> {
+        std::fs::read_to_string(directory.join(name)).ok()
+    }
+
+    #[gpui::test]
+    async fn restores_tracked_untracked_and_deleted_files(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+
+        let project = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        init_repo(project.path());
+        std::fs::write(project.path().join("tracked.txt"), "one").unwrap();
+        git(project.path(), &["add", "tracked.txt"]);
+        git(project.path(), &["commit", "--quiet", "-m", "base"]);
+
+        // Before the turn: one modified file and one new, untracked file.
+        std::fs::write(project.path().join("tracked.txt"), "edited before").unwrap();
+        std::fs::write(project.path().join("untracked.txt"), "kept").unwrap();
+
+        let checkpoint = capture(store.path(), project.path(), "session-a", 0)
+            .await
+            .expect("the checkpoint is taken");
+
+        // The turn makes a mess: both files are rewritten and a third appears.
+        std::fs::write(project.path().join("tracked.txt"), "broken").unwrap();
+        std::fs::write(project.path().join("untracked.txt"), "broken").unwrap();
+        std::fs::write(project.path().join("created.txt"), "new").unwrap();
+
+        let report = restore(store.path(), &checkpoint)
+            .await
+            .expect("the checkpoint is restored");
+
+        assert_eq!(written(project.path(), "tracked.txt").as_deref(), Some("edited before"));
+        assert_eq!(written(project.path(), "untracked.txt").as_deref(), Some("kept"));
+        assert_eq!(written(project.path(), "created.txt"), None);
+        assert_eq!(report.restored, 2);
+        assert_eq!(report.removed, 1);
+        assert!(report.failed.is_empty());
+    }
+
+    #[gpui::test]
+    async fn the_project_repository_is_left_alone(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+
+        let project = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        init_repo(project.path());
+        std::fs::write(project.path().join("a.txt"), "a").unwrap();
+        git(project.path(), &["add", "a.txt"]);
+        git(project.path(), &["commit", "--quiet", "-m", "base"]);
+        std::fs::write(project.path().join("dirty.txt"), "dirty").unwrap();
+
+        let before = git_output(project.path(), &["status", "--porcelain"]);
+
+        capture(store.path(), project.path(), "session-a", 0)
+            .await
+            .expect("the checkpoint is taken");
+
+        let after = git_output(project.path(), &["status", "--porcelain"]);
+        assert_eq!(before, after, "the project's git status must not change");
+
+        let refs = git_output(project.path(), &["for-each-ref", "refs/checkpoints"]);
+        assert!(refs.is_empty(), "checkpoints live outside the project");
+    }
+
+    #[gpui::test]
+    async fn only_the_newest_checkpoints_are_kept(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+
+        let project = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        init_repo(project.path());
+        std::fs::write(project.path().join("a.txt"), "a").unwrap();
+
+        for turn in 0..MAX_CHECKPOINTS + 3 {
+            capture(store.path(), project.path(), "session-a", turn)
+                .await
+                .expect("the checkpoint is taken");
+        }
+
+        let git_dir = shadow_git_dir(store.path(), project.path());
+        let refs = git_output(
+            project.path(),
+            &[
+                "--git-dir",
+                git_dir.to_str().unwrap(),
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/checkpoints/session-a/",
+            ],
+        );
+        assert_eq!(refs.lines().count(), MAX_CHECKPOINTS);
+        assert!(!refs.contains("/0"));
+        assert!(!refs.contains("/2"));
+        assert!(refs.contains("/12"));
+    }
+}

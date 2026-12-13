@@ -4,6 +4,10 @@ All notable user-facing changes to Wu are listed here, newest first.
 
 ## Unreleased
 
+**Experience**
+
+- Each agent turn now records a file checkpoint before the agent can edit; the session timeline offers "Restore files" to put the worktree back, including deleting the files that turn created (#49)
+
 **Fixes**
 
 - Normalize `PATH` casing from the CLI environment on Windows, so extensions work when a shell reports `path` or `Path`

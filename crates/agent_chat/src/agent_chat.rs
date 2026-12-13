@@ -1,5 +1,6 @@
 mod agent_chat_settings;
 mod agent_panel;
+mod checkpoint;
 mod chat_panel;
 mod chat_style;
 mod chat_view;
