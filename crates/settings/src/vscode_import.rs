@@ -52,6 +52,14 @@ impl std::fmt::Display for VsCodeSettingsLoadError {
     }
 }
 
+impl VsCodeSettingsLoadError {
+    /// True when the editor has no settings file, so only keybindings can be
+    /// imported. A file that exists but does not load is not missing.
+    pub fn is_missing(&self) -> bool {
+        matches!(self, VsCodeSettingsLoadError::Missing { .. })
+    }
+}
+
 impl std::error::Error for VsCodeSettingsLoadError {}
 
 pub struct VsCodeSettings {
@@ -78,6 +86,18 @@ impl VsCodeSettings {
             VsCodeSettingsSource::VsCode => vscode_settings_file_paths(),
             VsCodeSettingsSource::Cursor => cursor_settings_file_paths(),
         };
+        Self::load_from_paths(candidate_paths, source, fs).await
+    }
+
+    /// Loads the last settings file found among `candidate_paths`.
+    ///
+    /// `load_user_settings` passes the per-user locations. Tests pass their own
+    /// paths, so an in-memory filesystem can hold the settings file.
+    pub async fn load_from_paths(
+        candidate_paths: Vec<PathBuf>,
+        source: VsCodeSettingsSource,
+        fs: Arc<dyn Fs>,
+    ) -> std::result::Result<Self, VsCodeSettingsLoadError> {
         let mut path = None;
         for candidate_path in candidate_paths.iter() {
             if fs.is_file(candidate_path).await {
@@ -1204,6 +1224,70 @@ mod tests {
     use super::*;
     use crate::settings_content::merge_from::MergeFrom;
     use anyhow::Result;
+    use fs::FakeFs;
+
+    #[gpui::test]
+    async fn a_settings_file_that_does_not_parse_is_not_a_missing_one(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+
+        let fs = FakeFs::new(cx.background_executor.clone());
+        let settings_path = PathBuf::from("/root/.config/Code/User/settings.json");
+        fs.insert_tree(
+            Path::new("/root"),
+            serde_json::json!({
+                ".config": {
+                    "Code": {
+                        "User": {
+                            "settings.json": "{ \"editor.fontSize\": "
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+
+        let error = match VsCodeSettings::load_from_paths(
+            vec![settings_path],
+            VsCodeSettingsSource::VsCode,
+            fs,
+        )
+        .await
+        {
+            Ok(_) => panic!("a settings file that does not parse must not load"),
+            Err(error) => error,
+        };
+
+        assert!(
+            !error.is_missing(),
+            "the import must report a failed settings import, not start the keybindings-only flow: {error}"
+        );
+        assert!(matches!(error, VsCodeSettingsLoadError::Broken(_)));
+        assert!(
+            error.to_string().contains("Error parsing"),
+            "the error should name the broken file: {error}"
+        );
+    }
+
+    #[gpui::test]
+    async fn no_settings_file_is_missing(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+
+        let fs = FakeFs::new(cx.background_executor.clone());
+        let error = match VsCodeSettings::load_from_paths(
+            vec![PathBuf::from("/root/.config/Code/User/settings.json")],
+            VsCodeSettingsSource::VsCode,
+            fs,
+        )
+        .await
+        {
+            Ok(_) => panic!("a missing settings file must not load"),
+            Err(error) => error,
+        };
+
+        assert!(error.is_missing());
+    }
 
     fn imported_reduce_motion(content: &str) -> Option<ReduceMotionMode> {
         VsCodeSettings::from_str(content, VsCodeSettingsSource::VsCode)

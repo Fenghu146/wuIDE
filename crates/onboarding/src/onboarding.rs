@@ -490,18 +490,19 @@ pub async fn handle_import_vscode_settings(
     let vscode_settings =
         match settings::VsCodeSettings::load_user_settings(source, fs.clone()).await {
             Ok(vscode_settings) => vscode_settings,
-            Err(settings::VsCodeSettingsLoadError::Broken(err)) => {
-                // The file exists but does not load. This is the failure the
-                // user must see, not a keybindings-only setup.
-                zlog::error!("Failed to load {source} settings: {err:?}");
-                workspace
-                    .update_in(cx, |workspace, _, cx| {
-                        workspace.toggle_status_toast(settings_import_failure_toast(cx), cx);
-                    })
-                    .ok();
-                return;
-            }
-            Err(settings::VsCodeSettingsLoadError::Missing { .. }) => {
+            Err(error) => {
+                if !error.is_missing() {
+                    // The file exists but does not load. This is the failure the
+                    // user must see, not a keybindings-only setup.
+                    zlog::error!("Failed to load {source} settings: {error:?}");
+                    workspace
+                        .update_in(cx, |workspace, _, cx| {
+                            workspace.toggle_status_toast(settings_import_failure_toast(cx), cx);
+                        })
+                        .ok();
+                    return;
+                }
+
                 // The two files are independent: a user can have
                 // `keybindings.json` without `settings.json`, and those
                 // keybindings must still come across. Only report a missing
