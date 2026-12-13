@@ -1,12 +1,13 @@
 use super::{ChatView, ui};
 use crate::{
     chat_style::{accent, ink, popover_card},
+    checkpoint::TurnCheckpoint,
     session::{ContextSnapshot, Entry, TurnUsage},
 };
 use agent_harness::ToolCall;
 use gpui::{
-    Anchor, AnyElement, Context, IntoElement, ListOffset, ParentElement, SharedString, Styled,
-    anchored, deferred, div, px,
+    Anchor, AnyElement, Context, IntoElement, ListOffset, ParentElement, PromptButton, PromptLevel,
+    SharedString, Styled, Window, anchored, deferred, div, px,
 };
 use i18n::t;
 use ui::{Tooltip, prelude::*};
@@ -30,6 +31,10 @@ enum TimelineMarkerKind {
     Turn {
         prompt: String,
         usage: Option<TurnUsage>,
+        /// The turn this marker stands for, counted from zero.
+        turn: usize,
+        /// Present once the checkpoint before this turn has been taken.
+        checkpoint: Option<TurnCheckpoint>,
     },
     Tool {
         name: String,
@@ -130,6 +135,7 @@ fn timeline_markers(
     entries: &[Entry],
     snapshots: &[ContextSnapshot],
     usages: &[TurnUsage],
+    checkpoints: &[TurnCheckpoint],
 ) -> Vec<TimelineMarker> {
     let mut markers = Vec::new();
     let mut last_at = 0;
@@ -144,6 +150,11 @@ fn timeline_markers(
                     kind: TimelineMarkerKind::Turn {
                         prompt: clip(text, PREVIEW_PROMPT_CHARS),
                         usage: usages.iter().find(|usage| usage.turn == turn).cloned(),
+                        turn,
+                        checkpoint: checkpoints
+                            .iter()
+                            .find(|checkpoint| checkpoint.turn == turn)
+                            .cloned(),
                     },
                 });
                 turn += 1;
@@ -449,7 +460,17 @@ impl ChatView {
         let session = self.session.read(cx);
         let snapshots = session.metadata().snapshots.clone();
         let usages = session.metadata().turn_usages.clone();
-        let markers = timeline_markers(self.entries(cx), &snapshots, &usages);
+        // A subagent view lists its own entries, but its checkpoints belong to
+        // the main session, so only the main view offers restores.
+        let checkpoints = if self.subagent.is_none() {
+            session.metadata().checkpoints.clone()
+        } else {
+            Vec::new()
+        };
+        // A restore while the agent is running would fight the agent's own
+        // edits, so the button only appears once the run has ended.
+        let can_restore = !session.is_working() && !session.is_restoring();
+        let markers = timeline_markers(self.entries(cx), &snapshots, &usages, &checkpoints);
         if markers.len() < 2 {
             return None;
         }
@@ -478,10 +499,26 @@ impl ChatView {
                         .unwrap_or(start);
                     let marker = markers[representative].clone();
                     let entry_index = marker.entry_index;
+                    // The representative may be a tool marker or a turn without a
+                    // checkpoint, so look for the newest checkpointed turn in the
+                    // whole bucket instead of only at the top of it.
+                    let restore_turn = markers[start..end]
+                        .iter()
+                        .rev()
+                        .find_map(|marker| match &marker.kind {
+                            TimelineMarkerKind::Turn {
+                                turn,
+                                checkpoint: Some(_),
+                                prompt,
+                                ..
+                            } => Some((*turn, prompt.clone())),
+                            _ => None,
+                        });
                     let tooltip: SharedString = match &marker.kind {
                         TimelineMarkerKind::Turn {
                             prompt,
                             usage: Some(usage),
+                            ..
                         } => format!(
                             "{} · {}",
                             prompt,
@@ -569,6 +606,46 @@ impl ChatView {
                             cx.notify();
                         }))
                         .child(shape)
+                        .when(is_hovered && can_restore, |this| {
+                            let Some((turn, prompt)) = restore_turn else {
+                                return this;
+                            };
+                            let prompt: SharedString = prompt.into();
+                            this.child(deferred(
+                                anchored()
+                                    .anchor(Anchor::RightCenter)
+                                    .snap_to_window_with_margin(px(8.))
+                                    .child(
+                                        div().pr(px(24.)).child(
+                                            popover_card(cx)
+                                                .w(px(280.))
+                                                .p(px(8.))
+                                                .gap(px(6.))
+                                                .child(
+                                                    div()
+                                                        .text_size(ui(11.))
+                                                        .text_color(colors.text_muted)
+                                                        .child(prompt),
+                                                )
+                                                .child(
+                                                    Button::new(
+                                                        ("restore-turn", turn),
+                                                        t!("Restore files"),
+                                                    )
+                                                    .style(ButtonStyle::OutlinedGhost)
+                                                    .size(ButtonSize::Compact)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.restore_turn_checkpoint(
+                                                                turn, window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                ),
+                                        ),
+                                    ),
+                            ))
+                        })
                         .when(is_selected, |this| {
                             this.child(deferred(
                                 anchored()
@@ -582,6 +659,91 @@ impl ChatView {
                 }))
                 .into_any_element(),
         )
+    }
+
+    /// Puts the worktree back the way it was before `turn`.
+    ///
+    /// The confirmation says what is lost, because a restore also deletes the
+    /// files the turn created.
+    fn restore_turn_checkpoint(
+        &mut self,
+        turn: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.read(cx).is_working() || self.session.read(cx).is_restoring() {
+            // The agent is still editing or another restore is running.
+            return;
+        }
+        let Some(checkpoint) = self.session.read(cx).checkpoint_for_turn(turn) else {
+            return;
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &t!("Restore the files to how they were before this turn?"),
+            Some(&t!(
+                "Files changed since then are replaced, and files created since then are deleted. This can't be undone."
+            )),
+            &[
+                PromptButton::new(t!("Restore")),
+                PromptButton::cancel(t!("Cancel")),
+            ],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if !matches!(answer.await, Ok(0)) {
+                return;
+            }
+            let restore = this
+                .update(cx, |this, cx| {
+                    if this.session.read(cx).is_working() {
+                        // The agent started a turn while the dialog was open.
+                        return None;
+                    }
+                    Some(this.session.update(cx, |session, cx| {
+                        session.restore_checkpoint(checkpoint, cx)
+                    }))
+                })
+                .ok()
+                .flatten();
+            let Some(restore) = restore else {
+                return;
+            };
+            let report = restore.await;
+            this.update(cx, |this, cx| {
+                let (message, is_error) = match &report {
+                    Ok(report) if report.failed.is_empty() => (
+                        t!(
+                            "Restored {count} files to before this turn.",
+                            count = report.restored + report.removed
+                        )
+                        .to_string(),
+                        false,
+                    ),
+                    Ok(report) => (
+                        t!(
+                            "Restored {count} files. {failed} could not be restored; see the log.",
+                            count = report.restored + report.removed,
+                            failed = report.failed.len()
+                        )
+                        .to_string(),
+                        true,
+                    ),
+                    Err(error) => {
+                        log::error!("could not restore a checkpoint: {error:#}");
+                        (
+                            t!("Could not restore the files. See the log for details.")
+                                .to_string(),
+                            true,
+                        )
+                    }
+                };
+                this.session
+                    .update(cx, |session, cx| session.push_notice(message, is_error, cx));
+            })
+            .ok();
+        })
+        .detach();
     }
 }
 
@@ -628,7 +790,7 @@ mod tests {
             input_tokens: 10,
             output_tokens: 5,
         }];
-        let markers = timeline_markers(&entries, &snapshots, &usages);
+        let markers = timeline_markers(&entries, &snapshots, &usages, &[]);
         assert_eq!(markers.len(), 4);
         assert!(matches!(
             markers[0].kind,
@@ -640,5 +802,34 @@ mod tests {
         assert!(matches!(markers[1].kind, TimelineMarkerKind::Tool { .. }));
         assert!(matches!(markers[2].kind, TimelineMarkerKind::Snapshot { .. }));
         assert!(matches!(markers[3].kind, TimelineMarkerKind::Turn { .. }));
+    }
+
+    #[test]
+    fn a_turn_marker_carries_its_checkpoint() {
+        let entries = vec![Entry::User {
+            text: "first".into(),
+            at: 10,
+            attachments: Vec::new(),
+            skills: Vec::new(),
+            undelivered: false,
+        }];
+        let checkpoints = vec![TurnCheckpoint {
+            turn: 0,
+            commit: "abc".into(),
+            root: "/repo".into(),
+            at: 5,
+        }];
+        let markers = timeline_markers(&entries, &[], &[], &checkpoints);
+
+        let TimelineMarkerKind::Turn {
+            turn,
+            checkpoint: Some(checkpoint),
+            ..
+        } = &markers[0].kind
+        else {
+            panic!("the turn marker should carry its checkpoint");
+        };
+        assert_eq!(*turn, 0);
+        assert_eq!(checkpoint.commit, "abc");
     }
 }

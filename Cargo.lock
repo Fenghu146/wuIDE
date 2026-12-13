@@ -157,6 +157,7 @@ dependencies = [
  "agent_harness",
  "anyhow",
  "assets",
+ "async-trait",
  "chrono",
  "collections",
  "command_palette_hooks",
