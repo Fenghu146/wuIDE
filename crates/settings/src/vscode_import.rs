@@ -1,5 +1,5 @@
 use crate::*;
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::Context as _;
 use collections::HashMap;
 use fs::Fs;
 use gpui::Rgba;
@@ -7,7 +7,7 @@ use paths::{cursor_settings_file_paths, vscode_settings_file_paths};
 use serde_json::{Map, Value};
 use std::{
     num::{NonZeroU32, NonZeroUsize},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -26,6 +26,34 @@ impl std::fmt::Display for VsCodeSettingsSource {
     }
 }
 
+/// Why a settings file could not be imported.
+#[derive(Debug)]
+pub enum VsCodeSettingsLoadError {
+    /// The editor has no settings file at all.
+    Missing { paths: Vec<PathBuf> },
+    /// A settings file exists, but it could not be read or parsed.
+    Broken(anyhow::Error),
+}
+
+impl std::fmt::Display for VsCodeSettingsLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VsCodeSettingsLoadError::Missing { paths } => write!(
+                f,
+                "No settings file found, expected to find it in one of the following paths:\n{}",
+                paths
+                    .iter()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+            VsCodeSettingsLoadError::Broken(error) => write!(f, "{error:#}"),
+        }
+    }
+}
+
+impl std::error::Error for VsCodeSettingsLoadError {}
+
 pub struct VsCodeSettings {
     pub source: VsCodeSettingsSource,
     pub path: Arc<Path>,
@@ -34,7 +62,7 @@ pub struct VsCodeSettings {
 
 impl VsCodeSettings {
     #[cfg(any(test, feature = "test-support"))]
-    pub fn from_str(content: &str, source: VsCodeSettingsSource) -> Result<Self> {
+    pub fn from_str(content: &str, source: VsCodeSettingsSource) -> anyhow::Result<Self> {
         Ok(Self {
             source,
             path: Path::new("/example-path/Code/User/settings.json").into(),
@@ -42,7 +70,10 @@ impl VsCodeSettings {
         })
     }
 
-    pub async fn load_user_settings(source: VsCodeSettingsSource, fs: Arc<dyn Fs>) -> Result<Self> {
+    pub async fn load_user_settings(
+        source: VsCodeSettingsSource,
+        fs: Arc<dyn Fs>,
+    ) -> std::result::Result<Self, VsCodeSettingsLoadError> {
         let candidate_paths = match source {
             VsCodeSettingsSource::VsCode => vscode_settings_file_paths(),
             VsCodeSettingsSource::Cursor => cursor_settings_file_paths(),
@@ -54,29 +85,30 @@ impl VsCodeSettings {
             }
         }
         let Some(path) = path else {
-            return Err(anyhow!(
-                "No settings file found, expected to find it in one of the following paths:\n{}",
-                candidate_paths
-                    .into_iter()
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            ));
+            return Err(VsCodeSettingsLoadError::Missing {
+                paths: candidate_paths,
+            });
         };
-        let content = fs.load(&path).await.with_context(|| {
-            format!(
-                "Error loading {} settings file from {}",
-                source,
-                path.display()
-            )
-        })?;
-        let content = serde_json_lenient::from_str(&content).with_context(|| {
-            format!(
-                "Error parsing {} settings file from {}",
-                source,
-                path.display()
-            )
-        })?;
+        let content = fs
+            .load(&path)
+            .await
+            .with_context(|| {
+                format!(
+                    "Error loading {} settings file from {}",
+                    source,
+                    path.display()
+                )
+            })
+            .map_err(VsCodeSettingsLoadError::Broken)?;
+        let content = serde_json_lenient::from_str(&content)
+            .with_context(|| {
+                format!(
+                    "Error parsing {} settings file from {}",
+                    source,
+                    path.display()
+                )
+            })
+            .map_err(VsCodeSettingsLoadError::Broken)?;
         Ok(Self {
             source,
             path: path.into(),
@@ -1171,6 +1203,7 @@ fn skip_default<T: Default + PartialEq>(value: T) -> Option<T> {
 mod tests {
     use super::*;
     use crate::settings_content::merge_from::MergeFrom;
+    use anyhow::Result;
 
     fn imported_reduce_motion(content: &str) -> Option<ReduceMotionMode> {
         VsCodeSettings::from_str(content, VsCodeSettingsSource::VsCode)

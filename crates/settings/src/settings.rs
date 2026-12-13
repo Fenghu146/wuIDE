@@ -7,6 +7,7 @@ mod keymap_file;
 mod settings_file;
 mod settings_store;
 mod vscode_import;
+mod vscode_keybindings;
 
 pub use settings_macros::RegisterSetting;
 
@@ -50,7 +51,11 @@ pub use settings_store::{
     SettingsJsonSchemaParams, SettingsKey, SettingsLocation, SettingsParseResult, SettingsStore,
 };
 
-pub use vscode_import::{VsCodeSettings, VsCodeSettingsSource};
+pub use vscode_import::{VsCodeSettings, VsCodeSettingsLoadError, VsCodeSettingsSource};
+pub use vscode_keybindings::{
+    KeybindingImport, UnmappedKeybinding, UnmappedKeybindingReason, VsCodeKeybindings,
+    import_vscode_keybindings,
+};
 
 pub use keymap_file::ActionSequence;
 
