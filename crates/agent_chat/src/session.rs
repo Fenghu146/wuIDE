@@ -1127,6 +1127,11 @@ pub struct AgentSession {
     snapshot_before_pending: bool,
     /// A turn is taking its checkpoint; its run has not started yet.
     starting_run: bool,
+    /// Counts turn starts, so a checkpoint that lands late cannot launch a turn
+    /// that was stopped or replaced meanwhile.
+    start_generation: u64,
+    /// A restore is writing the worktree; new turns wait for it.
+    restoring: bool,
     /// Where turn checkpoints are kept. Tests point this at a temporary folder.
     checkpoint_store: PathBuf,
     save_metadata_task: Task<()>,
@@ -1224,6 +1229,8 @@ impl AgentSession {
             languages,
             snapshot_before_pending: true,
             starting_run: false,
+            start_generation: 0,
+            restoring: false,
             checkpoint_store: crate::checkpoint::store_root(),
             save_metadata_task: Task::ready(()),
             save_entries_task: Task::ready(()),
@@ -1296,6 +1303,11 @@ impl AgentSession {
 
     pub fn is_working(&self) -> bool {
         self.working || self.columns.iter().any(|column| column.working)
+    }
+
+    /// True while a checkpoint restore writes the worktree.
+    pub fn is_restoring(&self) -> bool {
+        self.restoring
     }
 
     fn agent_activity(&self) -> Option<workspace::AgentActivity> {
@@ -1653,7 +1665,10 @@ impl AgentSession {
                 .is_some_and(|pending| is_command(pending) || is_command(&prompt));
         // A turn that is still taking its checkpoint has no run to steer, so a
         // new message waits instead of starting a second run on the worktree.
-        if self.starting_run || (self.working && (steering_command || merging_command)) {
+        if self.starting_run
+            || self.restoring
+            || (self.working && (steering_command || merging_command))
+        {
             self.next_queue_id += 1;
             self.queue.insert(
                 0,
@@ -1704,25 +1719,29 @@ impl AgentSession {
                 attachments: attachment_paths(&prompt.attachments),
                 skills: prompt.skills.clone(),
             };
+            if new_turn {
+                // The run stayed open after its last turn, so the next turn
+                // edits files in the same process. It needs a checkpoint too,
+                // so send only after the capture finishes.
+                self.start_run(prompt, Some(steer), cx);
+                return;
+            }
             if run.steering.try_send(steer).is_ok() {
-                if new_turn {
-                    self.turn_prompts = 1;
-                    self.turn_prompt_id = None;
-                } else {
-                    self.turn_prompts += 1;
-                }
+                self.turn_prompts += 1;
                 cx.notify();
                 return;
             }
             self.run = None;
         }
-        self.start_run(prompt, cx);
+        self.start_run(prompt, None, cx);
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         self.prompt_after_stop = None;
-        // A turn waiting for its checkpoint must not start after this.
+        // A turn waiting for its checkpoint must not start after this, and a
+        // checkpoint that lands later must not revive it.
         self.starting_run = false;
+        self.start_generation += 1;
         self.user_stopped = true;
         let primary_running = self.run.is_some();
         if let Some(run) = &self.run {
@@ -1889,12 +1908,30 @@ impl AgentSession {
     }
 
     pub fn restore_checkpoint(
-        &self,
+        &mut self,
         checkpoint: crate::checkpoint::TurnCheckpoint,
         cx: &mut Context<Self>,
     ) -> Task<anyhow::Result<crate::checkpoint::RestoreReport>> {
+        if self.restoring {
+            return Task::ready(Err(anyhow::anyhow!("a restore is already running")));
+        }
+        self.restoring = true;
         let store = self.checkpoint_store.clone();
-        cx.background_spawn(async move { crate::checkpoint::restore(&store, &checkpoint).await })
+        let restore = cx.background_spawn(async move {
+            crate::checkpoint::restore(&store, &checkpoint).await
+        });
+        cx.spawn(async move |this, cx| {
+            let report = restore.await;
+            // Messages sent meanwhile waited in the queue. Send them now that
+            // the worktree is settled, so each turn still takes a checkpoint.
+            this.update(cx, |this, cx| {
+                this.restoring = false;
+                this.send_next_queued(cx);
+                cx.notify();
+            })
+            .log_err();
+            report
+        })
     }
 
     /// Takes the turn's checkpoint first, then starts the agent.
@@ -1902,7 +1939,12 @@ impl AgentSession {
     /// The agent can edit files as soon as its run starts. A checkpoint taken
     /// after that moment would contain the agent's own edits, so the run waits
     /// for the capture to finish, whether it succeeded or not.
-    fn start_run(&mut self, prompt: Prompt, cx: &mut Context<Self>) {
+    fn start_run(
+        &mut self,
+        prompt: Prompt,
+        steer: Option<SteerMessage>,
+        cx: &mut Context<Self>,
+    ) {
         let turn = self
             .transcript
             .entries
@@ -1916,20 +1958,46 @@ impl AgentSession {
         let capture = cx.background_spawn(async move {
             crate::checkpoint::capture(&store, &worktree, &session_id, turn).await
         });
+        self.start_generation += 1;
+        let generation = self.start_generation;
         self.starting_run = true;
         cx.spawn(async move |this, cx| {
             let checkpoint = capture.await;
             this.update(cx, |this, cx| {
-                if !this.starting_run {
-                    // Stopped while the checkpoint was taken.
+                if this.deleted || this.start_generation != generation {
+                    // Stopped, replaced by a newer turn, or closed while the
+                    // checkpoint was taken: this turn must not start.
                     return;
                 }
                 this.record_turn_checkpoint(turn, checkpoint, cx);
-                this.begin_run(prompt, cx);
+                match steer {
+                    Some(steer) => this.steer_new_turn(prompt, steer, cx),
+                    None => this.begin_run(prompt, cx),
+                }
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Sends the first message of a turn to a run that stayed open after its
+    /// last turn. Only called after the turn's checkpoint is saved.
+    fn steer_new_turn(&mut self, prompt: Prompt, steer: SteerMessage, cx: &mut Context<Self>) {
+        self.starting_run = false;
+        let sent = self
+            .run
+            .as_ref()
+            .is_some_and(|run| run.steering.try_send(steer).is_ok());
+        if sent {
+            self.turn_prompts = 1;
+            self.turn_prompt_id = None;
+            cx.notify();
+            return;
+        }
+        // The run closed meanwhile, so this message starts one of its own. Its
+        // checkpoint replaces the one just recorded for the same turn.
+        self.run = None;
+        self.start_run(prompt, None, cx);
     }
 
     /// Starts the agent. Only [`AgentSession::start_run`] calls this, after the
@@ -2122,7 +2190,7 @@ impl AgentSession {
             self.metadata.fork_source = None;
             self.save_metadata(cx);
             self.working = true;
-            self.start_run(prompt, cx);
+            self.start_run(prompt, None, cx);
             cx.notify();
             return;
         }
@@ -2130,7 +2198,7 @@ impl AgentSession {
             Some(prompt) if !self.deleted => {
                 self.working = true;
                 self.working_since = Some(Instant::now());
-                self.start_run(prompt, cx);
+                self.start_run(prompt, None, cx);
             }
             _ => {
                 self.working = false;

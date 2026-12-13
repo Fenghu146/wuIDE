@@ -1240,7 +1240,9 @@ async fn a_stopped_message_can_be_edited_until_the_agent_changes_something(
     assert_eq!(editable(cx), None);
     // The run now starts after the turn's checkpoint is saved, so wait for it.
     run_until(cx, |cx| {
-        session.read_with(cx, |session, _| session.is_working())
+        session.read_with(cx, |session, _| {
+            session.metadata().dropped_prompt.is_none()
+        })
     });
     session.read_with(cx, |session, _| {
         assert_eq!(
@@ -3234,6 +3236,65 @@ async fn a_stop_while_the_checkpoint_is_taken_never_starts_the_run(cx: &mut Test
         assert!(
             session.checkpoint_for_turn(0).is_none(),
             "a cancelled turn records no restore point"
+        );
+    });
+}
+
+#[gpui::test]
+async fn a_turn_that_reuses_a_retained_run_takes_a_checkpoint_first(
+    cx: &mut TestAppContext,
+) {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store_directory = tempfile::tempdir().expect("checkpoint store");
+    git_in(directory.path(), &["init", "--quiet"]);
+    let store = new_store(directory.path(), cx);
+    let session = store.update(cx, |store, cx| {
+        store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+    });
+    session.update(cx, |session, _| {
+        session.set_checkpoint_store(store_directory.path().to_path_buf());
+    });
+
+    // The first turn runs and ends.
+    session.update(cx, |session, cx| {
+        session.send_message("scenario:happy", cx)
+    });
+    run_until(cx, |cx| {
+        session.read_with(cx, |session, _| !session.is_working() && session.run.is_none())
+    });
+
+    // OpenCode keeps its run open after a completed turn: `working` is false
+    // while the run and its steering channel stay alive.
+    let (steering, mut steers) = tokio::sync::mpsc::channel(4);
+    let (permission, _permission) = tokio::sync::watch::channel(PermissionMode::default());
+    session.update(cx, |session, _| {
+        session.working = false;
+        session.run = Some(ActiveRun {
+            steering,
+            interrupt: CancellationToken::new(),
+            permission,
+            _events: Task::ready(()),
+        });
+    });
+
+    session.update(cx, |session, cx| {
+        session.send_message("scenario:happy", cx)
+    });
+
+    let mut steered = false;
+    for _ in 0..300 {
+        cx.run_until_parked();
+        if steers.try_recv().is_ok() {
+            steered = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(steered, "the second turn must reach the run that stayed open");
+    session.read_with(cx, |session, _| {
+        assert!(
+            session.checkpoint_for_turn(1).is_some(),
+            "a turn that reuses an open run must take its checkpoint first"
         );
     });
 }

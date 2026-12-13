@@ -10,11 +10,12 @@
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
 };
 use time::OffsetDateTime;
-use util::command::new_command;
+use util::command::{Command, new_command};
 
 /// Checkpoints kept for one session. Older turns are dropped.
 pub const MAX_CHECKPOINTS: usize = 10;
@@ -59,16 +60,24 @@ pub async fn capture(
             worktree.to_string_lossy()
         )
     })?;
-    let git_dir = shadow_git_dir(store, &root);
+    // One operation at a time per worktree: its shadow repository has a single
+    // index and object database, and two chats may share the same worktree.
+    let operation = Operation::begin(store, &root).await;
+    let git_dir = operation.git_dir.clone();
+    let index = operation.index.clone();
     init_shadow_repo(&git_dir).await?;
 
     // Stages the worktree as it is now, including untracked files, and honours
     // the project's `.gitignore`.
-    run(&root, &git_dir, &["add", "--all"]).await?;
-    let tree = run(&root, &git_dir, &["write-tree"]).await?;
+    run(&root, &git_dir, &index, &["add", "--all"]).await?;
+    // A file the project tracks but its `.gitignore` matches is skipped by
+    // `add --all`. A restore would then delete it, so add those by force.
+    stage_ignored_tracked(&root, &git_dir, &index).await?;
+    let tree = run(&root, &git_dir, &index, &["write-tree"]).await?;
     let commit = run(
         &root,
         &git_dir,
+        &index,
         &["commit-tree", tree.trim(), "-m", "wu checkpoint"],
     )
     .await?;
@@ -76,11 +85,12 @@ pub async fn capture(
     run(
         &root,
         &git_dir,
+        &index,
         &["update-ref", &checkpoint_ref(session_id, turn), &commit],
     )
     .await?;
 
-    prune(&root, &git_dir, session_id).await;
+    prune(&root, &git_dir, &index, session_id).await;
 
     Ok(TurnCheckpoint {
         turn,
@@ -93,14 +103,17 @@ pub async fn capture(
 /// Puts every file back the way it was when `checkpoint` was taken.
 pub async fn restore(store: &Path, checkpoint: &TurnCheckpoint) -> Result<RestoreReport> {
     let root = &checkpoint.root;
-    let git_dir = shadow_git_dir(store, root);
-    if !git_dir.is_dir() {
+    if !shadow_git_dir(store, root).is_dir() {
         bail!("no checkpoint store for {}", root.to_string_lossy());
     }
+    let operation = Operation::begin(store, root).await;
+    let git_dir = operation.git_dir.clone();
+    let index = operation.index.clone();
 
     let listed = run(
         root,
         &git_dir,
+        &index,
         &[
             "ls-tree",
             "-r",
@@ -120,8 +133,8 @@ pub async fn restore(store: &Path, checkpoint: &TurnCheckpoint) -> Result<Restor
     )
     .await?;
 
-    run(root, &git_dir, &["read-tree", &checkpoint.commit]).await?;
-    run(root, &git_dir, &["checkout-index", "-a", "-f"]).await?;
+    run(root, &git_dir, &index, &["read-tree", &checkpoint.commit]).await?;
+    run(root, &git_dir, &index, &["checkout-index", "-a", "-f"]).await?;
 
     let mut report = RestoreReport {
         restored: snapshot.len(),
@@ -135,6 +148,14 @@ pub async fn restore(store: &Path, checkpoint: &TurnCheckpoint) -> Result<Restor
             report.failed.push((path, "the path leaves the worktree".to_string()));
             continue;
         };
+        if has_symlinked_parent(root, &path) {
+            // Removing through a symlinked folder could delete a file outside
+            // the worktree. Report it instead of guessing.
+            report
+                .failed
+                .push((path, "a folder on its path is a symlink".to_string()));
+            continue;
+        }
         match std::fs::remove_file(&absolute) {
             Ok(()) => report.removed += 1,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -154,11 +175,12 @@ pub fn find_worktree_root(start: &Path) -> Option<PathBuf> {
 }
 
 /// Drops all but the newest [`MAX_CHECKPOINTS`] turns of one session.
-async fn prune(root: &Path, git_dir: &Path, session_id: &str) {
+async fn prune(root: &Path, git_dir: &Path, index: &Path, session_id: &str) {
     let prefix = format!("refs/checkpoints/{session_id}/");
     let Ok(refs) = run(
         root,
         git_dir,
+        index,
         &["for-each-ref", "--format=%(refname)", &prefix],
     )
     .await
@@ -177,7 +199,7 @@ async fn prune(root: &Path, git_dir: &Path, session_id: &str) {
 
     let mut dropped_any = false;
     for (_, reference) in turns.iter().rev().skip(MAX_CHECKPOINTS) {
-        if run(root, git_dir, &["update-ref", "-d", reference])
+        if run(root, git_dir, index, &["update-ref", "-d", reference])
             .await
             .is_ok()
         {
@@ -186,8 +208,11 @@ async fn prune(root: &Path, git_dir: &Path, session_id: &str) {
     }
 
     if dropped_any {
-        // The refs are gone, so the objects are safe to drop.
-        let _ = run(root, git_dir, &["gc", "--quiet", "--prune=now"]).await;
+        // The refs are gone, so the objects are safe to drop. A failure here
+        // only leaves the pruned objects on disk, but say so in the log.
+        if let Err(error) = run(root, git_dir, index, &["gc", "--quiet", "--prune=now"]).await {
+            log::info!("could not drop pruned checkpoints: {error:#}");
+        }
     }
 }
 
@@ -235,18 +260,110 @@ async fn init_shadow_repo(git_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// One capture or restore in the shadow repository of one worktree.
+///
+/// It holds the worktree's lock for as long as it lives and owns the index file
+/// git uses, so operations never share an index or interleave their commands.
+struct Operation {
+    git_dir: PathBuf,
+    index: PathBuf,
+    _lock: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Operation {
+    async fn begin(store: &Path, root: &Path) -> Self {
+        let git_dir = shadow_git_dir(store, root);
+        let lock = repo_lock(&git_dir).lock_owned().await;
+        let index = git_dir.join(format!("wuide-index-{}", uuid::Uuid::new_v4()));
+        Self {
+            git_dir,
+            index,
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for Operation {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_file(&self.index)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            log::debug!("could not remove {}: {error}", self.index.display());
+        }
+    }
+}
+
+/// The lock of one shadow repository, shared by every chat that uses it.
+fn repo_lock(git_dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let locks = LOCKS.get_or_init(Default::default);
+    let mut locks = locks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    locks
+        .entry(git_dir.to_path_buf())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+/// Adds the files the project tracks but its `.gitignore` matches, so they are
+/// in the snapshot and a restore leaves them alone.
+async fn stage_ignored_tracked(worktree: &Path, git_dir: &Path, index: &Path) -> Result<()> {
+    let listed = run_project(
+        worktree,
+        &[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--ignored",
+            "--exclude-standard",
+        ],
+    )
+    .await?;
+    let paths = paths_from_git(&listed);
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut command = shadow_command(worktree, git_dir, index);
+    command.args(["add", "-f", "--"]);
+    for path in &paths {
+        command.arg(path);
+    }
+    finish(&mut command, &["add", "-f"])
+        .await
+        .map(|_| ())
+}
+
 /// Runs git against the shadow repository, with the project as its worktree.
-async fn run(worktree: &Path, git_dir: &Path, args: &[&str]) -> Result<String> {
+async fn run(worktree: &Path, git_dir: &Path, index: &Path, args: &[&str]) -> Result<String> {
+    let mut command = shadow_command(worktree, git_dir, index);
+    command.args(args);
+    finish(&mut command, args).await
+}
+
+fn shadow_command(worktree: &Path, git_dir: &Path, index: &Path) -> Command {
     let mut command = new_command("git");
     command
         .arg("--git-dir")
         .arg(git_dir)
         .arg("--work-tree")
         .arg(worktree)
-        .args(["-c", "user.name=WuIDE", "-c", "user.email=checkpoint@wuide.invalid"])
+        .args([
+            "-c",
+            "user.name=WuIDE",
+            "-c",
+            "user.email=checkpoint@wuide.invalid",
+        ])
         .args(["-c", "gc.auto=0"])
-        .args(args)
+        // A user-wide `core.autocrlf` must not rewrite the bytes this checkout
+        // writes back, and the shadow repository stores the worktree as it is.
+        .args(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false"])
+        .env("GIT_INDEX_FILE", index)
         .current_dir(worktree);
+    command
+}
+
+async fn finish(command: &mut Command, args: &[&str]) -> Result<String> {
     let output = command
         .output()
         .await
@@ -283,6 +400,29 @@ fn paths_from_git(listed: &str) -> Vec<PathBuf> {
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .collect()
+}
+
+/// True when a folder between `root` and `path` is a symlink, so removing the
+/// file could reach outside the worktree.
+fn has_symlinked_parent(root: &Path, path: &Path) -> bool {
+    let mut current = root.to_path_buf();
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
+        if components.peek().is_none() {
+            // The file itself: removing a symlink removes only the link.
+            return false;
+        }
+        let Component::Normal(name) = component else {
+            return true;
+        };
+        current.push(name);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.is_symlink() => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// Joins a repository-relative path, refusing anything that would leave the
@@ -392,6 +532,47 @@ mod tests {
 
         let refs = git_output(project.path(), &["for-each-ref", "refs/checkpoints"]);
         assert!(refs.is_empty(), "checkpoints live outside the project");
+    }
+
+    #[gpui::test]
+    async fn a_tracked_file_its_gitignore_matches_survives_a_restore(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+
+        let project = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        init_repo(project.path());
+        std::fs::write(project.path().join(".gitignore"), "*.log\n").unwrap();
+        std::fs::write(project.path().join("secret.log"), "keep me").unwrap();
+        git(project.path(), &["add", ".gitignore"]);
+        // A tracked file stays tracked even when `.gitignore` matches it.
+        git(project.path(), &["add", "-f", "secret.log"]);
+        git(project.path(), &["commit", "--quiet", "-m", "base"]);
+
+        let checkpoint = capture(store.path(), project.path(), "session-a", 0)
+            .await
+            .expect("the checkpoint is taken");
+
+        // The turn changes another file and never touches `secret.log`.
+        std::fs::write(project.path().join(".gitignore"), "*.log\n*.tmp\n").unwrap();
+        std::fs::write(project.path().join("created.txt"), "new").unwrap();
+
+        let report = restore(store.path(), &checkpoint)
+            .await
+            .expect("the checkpoint is restored");
+
+        assert_eq!(
+            written(project.path(), "secret.log").as_deref(),
+            Some("keep me"),
+            "a restore must keep an ignored file the turn never changed"
+        );
+        assert_eq!(
+            written(project.path(), ".gitignore").as_deref(),
+            Some("*.log\n")
+        );
+        assert_eq!(written(project.path(), "created.txt"), None);
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
     }
 
     #[gpui::test]

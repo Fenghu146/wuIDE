@@ -460,10 +460,16 @@ impl ChatView {
         let session = self.session.read(cx);
         let snapshots = session.metadata().snapshots.clone();
         let usages = session.metadata().turn_usages.clone();
-        let checkpoints = session.metadata().checkpoints.clone();
+        // A subagent view lists its own entries, but its checkpoints belong to
+        // the main session, so only the main view offers restores.
+        let checkpoints = if self.subagent.is_none() {
+            session.metadata().checkpoints.clone()
+        } else {
+            Vec::new()
+        };
         // A restore while the agent is running would fight the agent's own
         // edits, so the button only appears once the run has ended.
-        let can_restore = !session.is_working();
+        let can_restore = !session.is_working() && !session.is_restoring();
         let markers = timeline_markers(self.entries(cx), &snapshots, &usages, &checkpoints);
         if markers.len() < 2 {
             return None;
@@ -493,6 +499,21 @@ impl ChatView {
                         .unwrap_or(start);
                     let marker = markers[representative].clone();
                     let entry_index = marker.entry_index;
+                    // The representative may be a tool marker or a turn without a
+                    // checkpoint, so look for the newest checkpointed turn in the
+                    // whole bucket instead of only at the top of it.
+                    let restore_turn = markers[start..end]
+                        .iter()
+                        .rev()
+                        .find_map(|marker| match &marker.kind {
+                            TimelineMarkerKind::Turn {
+                                turn,
+                                checkpoint: Some(_),
+                                prompt,
+                                ..
+                            } => Some((*turn, prompt.clone())),
+                            _ => None,
+                        });
                     let tooltip: SharedString = match &marker.kind {
                         TimelineMarkerKind::Turn {
                             prompt,
@@ -586,17 +607,10 @@ impl ChatView {
                         }))
                         .child(shape)
                         .when(is_hovered && can_restore, |this| {
-                            let TimelineMarkerKind::Turn {
-                                turn,
-                                checkpoint: Some(_),
-                                prompt,
-                                ..
-                            } = &marker.kind
-                            else {
+                            let Some((turn, prompt)) = restore_turn else {
                                 return this;
                             };
-                            let turn = *turn;
-                            let prompt: SharedString = prompt.clone().into();
+                            let prompt: SharedString = prompt.into();
                             this.child(deferred(
                                 anchored()
                                     .anchor(Anchor::RightCenter)
@@ -657,8 +671,8 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.session.read(cx).is_working() {
-            // The agent is still editing; its turn has no settled state yet.
+        if self.session.read(cx).is_working() || self.session.read(cx).is_restoring() {
+            // The agent is still editing or another restore is running.
             return;
         }
         let Some(checkpoint) = self.session.read(cx).checkpoint_for_turn(turn) else {
@@ -682,10 +696,16 @@ impl ChatView {
             }
             let restore = this
                 .update(cx, |this, cx| {
-                    this.session
-                        .update(cx, |session, cx| session.restore_checkpoint(checkpoint, cx))
+                    if this.session.read(cx).is_working() {
+                        // The agent started a turn while the dialog was open.
+                        return None;
+                    }
+                    Some(this.session.update(cx, |session, cx| {
+                        session.restore_checkpoint(checkpoint, cx)
+                    }))
                 })
-                .ok();
+                .ok()
+                .flatten();
             let Some(restore) = restore else {
                 return;
             };
