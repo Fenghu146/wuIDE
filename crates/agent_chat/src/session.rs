@@ -1125,6 +1125,8 @@ pub struct AgentSession {
     noticed_auto_unavailable: bool,
     languages: Arc<LanguageRegistry>,
     snapshot_before_pending: bool,
+    /// Where turn checkpoints are kept. Tests point this at a temporary folder.
+    checkpoint_store: PathBuf,
     save_metadata_task: Task<()>,
     save_entries_task: Task<()>,
 }
@@ -1219,6 +1221,7 @@ impl AgentSession {
             noticed_auto_unavailable: false,
             languages,
             snapshot_before_pending: true,
+            checkpoint_store: crate::checkpoint::store_root(),
             save_metadata_task: Task::ready(()),
             save_entries_task: Task::ready(()),
         }
@@ -1226,6 +1229,13 @@ impl AgentSession {
 
     pub fn metadata(&self) -> &SessionMetadata {
         &self.metadata
+    }
+
+    /// Points checkpoints at another folder. Tests use it so they never write
+    /// to the user's data directory.
+    #[cfg(test)]
+    pub(crate) fn set_checkpoint_store(&mut self, store: PathBuf) {
+        self.checkpoint_store = store;
     }
 
     pub fn kind(&self) -> AgentKind {
@@ -1831,49 +1841,36 @@ impl AgentSession {
         session_snapshots::capture_session_boundary(cx, request);
     }
 
-    /// Records what the worktree looks like before a turn can edit it.
-    ///
-    /// The capture runs in the background. Until it finishes the turn has no
-    /// restore point, which is why the timeline only offers one for turns whose
-    /// checkpoint is recorded.
-    fn capture_turn_checkpoint(&mut self, cx: &mut Context<Self>) {
-        let turn = self
-            .transcript
-            .entries
-            .iter()
-            .filter(|entry| matches!(entry, Entry::User { .. }))
-            .count()
-            .saturating_sub(1);
-        let worktree = self.metadata.cwd.clone();
-        let session_id = self.metadata.id.clone();
-        cx.spawn(async move |this, cx| {
-            let store = crate::checkpoint::store_root();
-            match crate::checkpoint::capture(&store, &worktree, &session_id, turn).await {
-                Ok(checkpoint) => {
-                    this.update(cx, |this, cx| {
-                        this.metadata
-                            .checkpoints
-                            .retain(|existing| existing.turn != turn);
-                        this.metadata.checkpoints.push(checkpoint);
-                        this.metadata.checkpoints.sort_by_key(|checkpoint| checkpoint.turn);
-                        let extra = this
-                            .metadata
-                            .checkpoints
-                            .len()
-                            .saturating_sub(crate::checkpoint::MAX_CHECKPOINTS);
-                        if extra > 0 {
-                            this.metadata.checkpoints.drain(..extra);
-                        }
-                        this.save_metadata(cx);
-                    })
-                    .ok();
-                }
-                Err(error) => {
-                    log::info!("no file checkpoint for turn {turn}: {error:#}");
-                }
+    /// Records a checkpoint in the session, or logs why there is none.
+    fn record_turn_checkpoint(
+        &mut self,
+        turn: usize,
+        checkpoint: anyhow::Result<crate::checkpoint::TurnCheckpoint>,
+        cx: &mut Context<Self>,
+    ) {
+        let checkpoint = match checkpoint {
+            Ok(checkpoint) => checkpoint,
+            Err(error) => {
+                log::info!("no file checkpoint for turn {turn}: {error:#}");
+                return;
             }
-        })
-        .detach();
+        };
+        self.metadata
+            .checkpoints
+            .retain(|existing| existing.turn != turn);
+        self.metadata.checkpoints.push(checkpoint);
+        self.metadata
+            .checkpoints
+            .sort_by_key(|checkpoint| checkpoint.turn);
+        let extra = self
+            .metadata
+            .checkpoints
+            .len()
+            .saturating_sub(crate::checkpoint::MAX_CHECKPOINTS);
+        if extra > 0 {
+            self.metadata.checkpoints.drain(..extra);
+        }
+        self.save_metadata(cx);
     }
 
     pub fn checkpoint_for_turn(&self, turn: usize) -> Option<crate::checkpoint::TurnCheckpoint> {
@@ -1889,13 +1886,43 @@ impl AgentSession {
         checkpoint: crate::checkpoint::TurnCheckpoint,
         cx: &mut Context<Self>,
     ) -> Task<anyhow::Result<crate::checkpoint::RestoreReport>> {
-        cx.background_spawn(async move {
-            crate::checkpoint::restore(&crate::checkpoint::store_root(), &checkpoint).await
-        })
+        let store = self.checkpoint_store.clone();
+        cx.background_spawn(async move { crate::checkpoint::restore(&store, &checkpoint).await })
     }
 
+    /// Takes the turn's checkpoint first, then starts the agent.
+    ///
+    /// The agent can edit files as soon as its run starts. A checkpoint taken
+    /// after that moment would contain the agent's own edits, so the run waits
+    /// for the capture to finish, whether it succeeded or not.
     fn start_run(&mut self, prompt: Prompt, cx: &mut Context<Self>) {
-        self.capture_turn_checkpoint(cx);
+        let turn = self
+            .transcript
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry, Entry::User { .. }))
+            .count()
+            .saturating_sub(1);
+        let worktree = self.metadata.cwd.clone();
+        let session_id = self.metadata.id.clone();
+        let store = self.checkpoint_store.clone();
+        let capture = cx.background_spawn(async move {
+            crate::checkpoint::capture(&store, &worktree, &session_id, turn).await
+        });
+        cx.spawn(async move |this, cx| {
+            let checkpoint = capture.await;
+            this.update(cx, |this, cx| {
+                this.record_turn_checkpoint(turn, checkpoint, cx);
+                this.begin_run(prompt, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Starts the agent. Only [`AgentSession::start_run`] calls this, after the
+    /// turn's checkpoint is saved.
+    fn begin_run(&mut self, prompt: Prompt, cx: &mut Context<Self>) {
         self.snapshot_session_boundary(session_snapshots::SnapshotKind::BeforeSession, cx);
         self.restart_on_next_send = false;
         self.turn_prompts = 1;

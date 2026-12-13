@@ -1238,6 +1238,10 @@ async fn a_stopped_message_can_be_edited_until_the_agent_changes_something(
     stopped_turn(&session, 1, read(), cx);
     session.update(cx, |session, cx| session.send_message("scenario:happy", cx));
     assert_eq!(editable(cx), None);
+    // The run now starts after the turn's checkpoint is saved, so wait for it.
+    run_until(cx, |cx| {
+        session.read_with(cx, |session, _| session.is_working())
+    });
     session.read_with(cx, |session, _| {
         assert_eq!(
             session.metadata().dropped_prompt,
@@ -2988,4 +2992,126 @@ async fn finished_runs_stay_unseen_until_viewed(cx: &mut TestAppContext) {
 
 fn session_id(session: &Entity<AgentSession>, cx: &mut TestAppContext) -> String {
     session.read_with(cx, |session, _| session.metadata().id.clone())
+}
+
+/// A harness that records whether the turn's checkpoint was already on disk
+/// when the run started.
+struct CheckpointCheckingHarness {
+    shadow_dir: PathBuf,
+    checkpoint_was_there: std::sync::Arc<std::sync::Mutex<Option<bool>>>,
+}
+
+#[async_trait::async_trait]
+impl agent_harness::Harness for CheckpointCheckingHarness {
+    fn id(&self) -> agent_harness::HarnessId {
+        agent_harness::HarnessId::ClaudeCode
+    }
+
+    fn display_name(&self) -> &str {
+        "checkpoint test"
+    }
+
+    fn supports_steering(&self) -> bool {
+        false
+    }
+
+    fn steering_mode(&self) -> agent_harness::SteeringMode {
+        agent_harness::SteeringMode::StepBoundary
+    }
+
+    fn reasoning_levels(&self) -> &[agent_harness::ReasoningLevel] {
+        &[]
+    }
+
+    async fn models(&self) -> Result<Vec<agent_harness::Model>, agent_harness::HarnessError> {
+        Ok(Vec::new())
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a test needs the answer before the run starts"
+    )]
+    async fn run(
+        &self,
+        _request: agent_harness::RunRequest,
+        _controls: agent_harness::RunControls,
+    ) -> Result<
+        futures::stream::BoxStream<
+            'static,
+            Result<agent_harness::AgentEvent, agent_harness::HarnessError>,
+        >,
+        agent_harness::HarnessError,
+    > {
+        let output = std::process::Command::new("git")
+            .arg("--git-dir")
+            .arg(&self.shadow_dir)
+            .args(["for-each-ref", "refs/checkpoints"])
+            .output();
+        let found =
+            output.is_ok_and(|output| output.status.success() && !output.stdout.is_empty());
+        *self.checkpoint_was_there.lock().unwrap() = Some(found);
+        Ok(Box::pin(futures::stream::empty()))
+    }
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a test sets up a real git repository"
+)]
+fn git_in(directory: &std::path::Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .args(["-c", "user.name=tests", "-c", "user.email=tests@example.com"])
+        .args(args)
+        .current_dir(directory)
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[gpui::test]
+async fn the_run_starts_only_after_the_checkpoint_is_saved(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store_directory = tempfile::tempdir().expect("checkpoint store");
+    git_in(directory.path(), &["init", "--quiet"]);
+    std::fs::write(directory.path().join("dirty.txt"), "before the turn").unwrap();
+
+    let checkpoint_was_there = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let store = new_store(directory.path(), cx);
+    store.update(cx, |store, _| {
+        store.harnesses.insert(
+            AgentKind::Claude,
+            std::sync::Arc::new(CheckpointCheckingHarness {
+                shadow_dir: crate::checkpoint::shadow_git_dir(
+                    store_directory.path(),
+                    directory.path(),
+                ),
+                checkpoint_was_there: checkpoint_was_there.clone(),
+            }),
+        );
+    });
+    let session = store.update(cx, |store, cx| {
+        store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+    });
+    session.update(cx, |session, _| {
+        session.set_checkpoint_store(store_directory.path().to_path_buf());
+    });
+
+    session.update(cx, |session, cx| {
+        session.send_message(Prompt::text("hello"), cx);
+    });
+    run_until(cx, |_| checkpoint_was_there.lock().unwrap().is_some());
+
+    assert_eq!(
+        *checkpoint_was_there.lock().unwrap(),
+        Some(true),
+        "the agent must not start before its turn's checkpoint is saved"
+    );
+    let checkpoint = session
+        .read_with(cx, |session, _| session.checkpoint_for_turn(0))
+        .expect("the first turn has a checkpoint");
+    assert_eq!(checkpoint.turn, 0);
 }

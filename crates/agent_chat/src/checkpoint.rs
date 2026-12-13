@@ -195,7 +195,8 @@ fn checkpoint_ref(session_id: &str, turn: usize) -> String {
     format!("refs/checkpoints/{session_id}/{turn}")
 }
 
-fn shadow_git_dir(store: &Path, root: &Path) -> PathBuf {
+/// The shadow repository that holds the checkpoints of one worktree.
+pub fn shadow_git_dir(store: &Path, root: &Path) -> PathBuf {
     store.join(worktree_key(root)).join("repo.git")
 }
 

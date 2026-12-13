@@ -461,6 +461,9 @@ impl ChatView {
         let snapshots = session.metadata().snapshots.clone();
         let usages = session.metadata().turn_usages.clone();
         let checkpoints = session.metadata().checkpoints.clone();
+        // A restore while the agent is running would fight the agent's own
+        // edits, so the button only appears once the run has ended.
+        let can_restore = !session.is_working();
         let markers = timeline_markers(self.entries(cx), &snapshots, &usages, &checkpoints);
         if markers.len() < 2 {
             return None;
@@ -582,7 +585,7 @@ impl ChatView {
                             cx.notify();
                         }))
                         .child(shape)
-                        .when(is_hovered, |this| {
+                        .when(is_hovered && can_restore, |this| {
                             let TimelineMarkerKind::Turn {
                                 turn,
                                 checkpoint: Some(_),
@@ -654,6 +657,10 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.session.read(cx).is_working() {
+            // The agent is still editing; its turn has no settled state yet.
+            return;
+        }
         let Some(checkpoint) = self.session.read(cx).checkpoint_for_turn(turn) else {
             return;
         };
