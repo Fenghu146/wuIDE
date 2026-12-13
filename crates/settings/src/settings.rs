@@ -54,7 +54,7 @@ pub use settings_store::{
 pub use vscode_import::{VsCodeSettings, VsCodeSettingsLoadError, VsCodeSettingsSource};
 pub use vscode_keybindings::{
     KeybindingImport, UnmappedKeybinding, UnmappedKeybindingReason, VsCodeKeybindings,
-    import_vscode_keybindings,
+    VsCodeKeybindingsLoadError, import_vscode_keybindings,
 };
 
 pub use keymap_file::ActionSequence;

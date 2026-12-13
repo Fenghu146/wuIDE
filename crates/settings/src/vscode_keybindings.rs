@@ -1,6 +1,5 @@
 use crate::*;
-use anyhow::{Context as _, Result, anyhow};
-use collections::IndexMap;
+use anyhow::{Context as _, Result};
 use fs::Fs;
 use paths::{cursor_keybindings_file_paths, vscode_keybindings_file_paths};
 use serde::Deserialize;
@@ -8,6 +7,42 @@ use serde_json::{Map, Value};
 use std::{path::Path, path::PathBuf, sync::Arc};
 
 const KEYMAP_TAB_SIZE: usize = 2;
+
+/// Why a `keybindings.json` could not be imported.
+#[derive(Debug)]
+pub enum VsCodeKeybindingsLoadError {
+    /// The editor has no keybindings file at all.
+    Missing { paths: Vec<PathBuf> },
+    /// A keybindings file exists, but it could not be read or parsed.
+    Broken(anyhow::Error),
+}
+
+impl VsCodeKeybindingsLoadError {
+    /// True when the editor has no keybindings file. A file that exists but
+    /// does not load is not missing.
+    pub fn is_missing(&self) -> bool {
+        matches!(self, VsCodeKeybindingsLoadError::Missing { .. })
+    }
+}
+
+impl std::fmt::Display for VsCodeKeybindingsLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VsCodeKeybindingsLoadError::Missing { paths } => write!(
+                f,
+                "No keybindings file found, expected to find it in one of the following paths:\n{}",
+                paths
+                    .iter()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+            VsCodeKeybindingsLoadError::Broken(error) => write!(f, "{error:#}"),
+        }
+    }
+}
+
+impl std::error::Error for VsCodeKeybindingsLoadError {}
 
 /// A `keybindings.json` file written by VS Code or Cursor.
 ///
@@ -39,7 +74,10 @@ impl VsCodeKeybindings {
         })
     }
 
-    pub async fn load(source: VsCodeSettingsSource, fs: Arc<dyn Fs>) -> Result<Self> {
+    pub async fn load(
+        source: VsCodeSettingsSource,
+        fs: Arc<dyn Fs>,
+    ) -> std::result::Result<Self, VsCodeKeybindingsLoadError> {
         let candidate_paths = match source {
             VsCodeSettingsSource::VsCode => vscode_keybindings_file_paths(),
             VsCodeSettingsSource::Cursor => cursor_keybindings_file_paths(),
@@ -51,14 +89,9 @@ impl VsCodeKeybindings {
             }
         }
         let Some(path) = path else {
-            return Err(anyhow!(
-                "No keybindings file found, expected to find it in one of the following paths:\n{}",
-                candidate_paths
-                    .into_iter()
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            ));
+            return Err(VsCodeKeybindingsLoadError::Missing {
+                paths: candidate_paths,
+            });
         };
         Self::load_path(path, source, fs).await
     }
@@ -69,21 +102,27 @@ impl VsCodeKeybindings {
         path: PathBuf,
         source: VsCodeSettingsSource,
         fs: Arc<dyn Fs>,
-    ) -> Result<Self> {
-        let content = fs.load(&path).await.with_context(|| {
-            format!(
-                "Error loading the {} keybindings file from {}",
-                source,
-                path.display()
-            )
-        })?;
-        let rules = parse_rules(&content).with_context(|| {
-            format!(
-                "Error parsing the {} keybindings file from {}",
-                source,
-                path.display()
-            )
-        })?;
+    ) -> std::result::Result<Self, VsCodeKeybindingsLoadError> {
+        let content = fs
+            .load(&path)
+            .await
+            .with_context(|| {
+                format!(
+                    "Error loading the {} keybindings file from {}",
+                    source,
+                    path.display()
+                )
+            })
+            .map_err(VsCodeKeybindingsLoadError::Broken)?;
+        let rules = parse_rules(&content)
+            .with_context(|| {
+                format!(
+                    "Error parsing the {} keybindings file from {}",
+                    source,
+                    path.display()
+                )
+            })
+            .map_err(VsCodeKeybindingsLoadError::Broken)?;
         Ok(Self {
             source,
             path: path.into(),
@@ -94,8 +133,13 @@ impl VsCodeKeybindings {
     /// Translates the rules into keymap sections, and collects the rules that
     /// have no Wu equivalent.
     pub fn translate(&self) -> KeybindingImport {
-        let mut sections: IndexMap<String, Map<String, Value>> = IndexMap::default();
+        let mut sections: Vec<Value> = Vec::new();
         let mut unmapped = Vec::new();
+        // Rules for the same context are merged only while they are adjacent.
+        // Merging every rule of a context into one section would move a rule
+        // ahead of a later rule with another context, and so change which
+        // binding wins when both contexts are active.
+        let mut pending: Option<(String, Map<String, Value>)> = None;
 
         for rule in &self.rules {
             let Some(keystrokes) = translate_keystrokes(&rule.key) else {
@@ -122,26 +166,37 @@ impl VsCodeKeybindings {
                 });
                 continue;
             };
-            sections
-                .entry(context)
-                .or_default()
-                .insert(keystrokes, Value::String(action.to_owned()));
+
+            let continues_section = matches!(&pending, Some((pending_context, _)) if *pending_context == context);
+            if continues_section {
+                if let Some((_, bindings)) = &mut pending {
+                    bindings.insert(keystrokes, Value::String(action.to_owned()));
+                }
+            } else {
+                if let Some((context, bindings)) = pending.take() {
+                    sections.push(keymap_section(&context, bindings));
+                }
+                let mut bindings = Map::new();
+                bindings.insert(keystrokes, Value::String(action.to_owned()));
+                pending = Some((context, bindings));
+            }
         }
 
-        let sections = sections
-            .into_iter()
-            .map(|(context, bindings)| {
-                let mut section = Map::new();
-                if !context.is_empty() {
-                    section.insert("context".to_string(), Value::String(context));
-                }
-                section.insert("bindings".to_string(), Value::Object(bindings));
-                Value::Object(section)
-            })
-            .collect();
+        if let Some((context, bindings)) = pending {
+            sections.push(keymap_section(&context, bindings));
+        }
 
         KeybindingImport { sections, unmapped }
     }
+}
+
+fn keymap_section(context: &str, bindings: Map<String, Value>) -> Value {
+    let mut section = Map::new();
+    if !context.is_empty() {
+        section.insert("context".to_string(), Value::String(context.to_owned()));
+    }
+    section.insert("bindings".to_string(), Value::Object(bindings));
+    Value::Object(section)
 }
 
 fn parse_rules(content: &str) -> Result<Vec<VsCodeKeybindingRule>> {
@@ -154,7 +209,8 @@ fn parse_rules(content: &str) -> Result<Vec<VsCodeKeybindingRule>> {
 /// The translated rules, ready to append to the user keymap.
 #[derive(Debug, Default)]
 pub struct KeybindingImport {
-    /// One keymap section per context, in the order the contexts first appear.
+    /// One keymap section per run of adjacent rules with the same context, in
+    /// source order, so a later rule still wins over an earlier one.
     pub sections: Vec<Value>,
     /// Rules that were left out, with the reason.
     pub unmapped: Vec<UnmappedKeybinding>,
@@ -229,6 +285,11 @@ pub async fn import_vscode_keybindings_at(
     }
 
     let mut contents = KeymapFile::load_keymap_file_at(&fs, keymap_path).await?;
+    // `append_top_level_array_value_in_json_text` replaces the whole text when
+    // it finds no top-level array, which would drop every existing binding and
+    // comment. Refuse to edit a keymap that does not load as a keymap.
+    KeymapFile::parse(&contents)
+        .context("The existing keymap is not a valid keymap; it was left unchanged")?;
     for section in &import.sections {
         let (range, text) = settings_json::append_top_level_array_value_in_json_text(
             &contents,
@@ -251,10 +312,17 @@ fn translate_keystrokes(key: &str) -> Option<String> {
     let mut chords = Vec::new();
     for chord in key.split_whitespace() {
         let mut parts: Vec<&str> = chord.split('+').collect();
-        let key_name = parts.pop()?.trim().to_ascii_lowercase();
+        let key_name = parts.pop()?.trim();
         if key_name.is_empty() {
             return None;
         }
+        // Physical key bindings, like `[KeyA]`, name a key by its position.
+        // Wu does not translate them, and the token would never match a key
+        // press, so they are reported instead of imported as a dead binding.
+        if key_name.starts_with('[') && key_name.ends_with(']') {
+            return None;
+        }
+        let key_name = key_name.to_ascii_lowercase();
 
         let mut keystroke = String::new();
         for modifier in parts {
@@ -295,8 +363,8 @@ fn translate_command(command: &str) -> Option<&'static str> {
         "workbench.action.closeActiveEditor" => "pane::CloseActiveItem",
         "workbench.action.quickOpen" => "file_finder::Toggle",
         "workbench.action.showCommands" => "command_palette::Toggle",
-        "workbench.action.navigateBack" => "workspace::GoBack",
-        "workbench.action.navigateForward" => "workspace::GoForward",
+        "workbench.action.navigateBack" => "pane::GoBack",
+        "workbench.action.navigateForward" => "pane::GoForward",
         "workbench.action.splitEditor" => "pane::SplitRight",
         "workbench.action.toggleSidebarVisibility" => "workspace::ToggleLeftDock",
         "workbench.action.togglePanel" => "workspace::ToggleBottomDock",
@@ -359,7 +427,10 @@ fn translate_context(when: Option<&str>) -> Option<String> {
     let when = when.trim();
 
     Some(match when {
-        "editorTextFocus" => "Editor".to_string(),
+        // Wu's bare `Editor` also matches single-line and auto-height inputs
+        // (the search panel and buffer search). VS Code's `editorTextFocus`
+        // excludes those, so keep this to full editors.
+        "editorTextFocus" => "Editor && mode == full".to_string(),
         "textInputFocus" => "Editor || Terminal".to_string(),
         "terminalFocus" => "Terminal".to_string(),
         "filesExplorerFocus" | "explorerViewletFocus" => "ProjectPanel".to_string(),
@@ -399,6 +470,78 @@ mod tests {
         assert_eq!(translate_keystrokes("ctrl+-"), Some("ctrl--".to_string()));
         assert_eq!(translate_keystrokes("ctrl+"), None);
         assert_eq!(translate_keystrokes("hyper+x"), None);
+        assert_eq!(translate_keystrokes("ctrl+[KeyA]"), None);
+        assert_eq!(translate_keystrokes("[KeyA]"), None);
+    }
+
+    #[test]
+    fn physical_key_tokens_are_reported_and_not_imported() {
+        let import = translate(r#"[{ "key": "ctrl+[KeyA]", "command": "undo" }]"#);
+
+        assert_eq!(import.binding_count(), 0);
+        assert!(import.sections.is_empty());
+        assert_eq!(
+            import.unmapped[0].reason,
+            UnmappedKeybindingReason::InvalidKey
+        );
+    }
+
+    #[test]
+    fn rules_keep_their_source_order_across_contexts() {
+        let import = translate(
+            r#"[
+              { "key": "ctrl+s", "command": "workbench.action.files.saveAll" },
+              { "key": "ctrl+s", "command": "workbench.action.files.save", "when": "editorTextFocus" },
+              { "key": "ctrl+s", "command": "workbench.action.files.saveAll" }
+            ]"#,
+        );
+
+        let contexts: Vec<&str> = import
+            .sections
+            .iter()
+            .map(|section| section.get("context").and_then(Value::as_str).unwrap_or(""))
+            .collect();
+        assert_eq!(contexts, ["", "Editor && mode == full", ""]);
+        // The last rule in the file wins, as it does in VS Code.
+        assert_eq!(
+            import.sections[2]["bindings"]["ctrl-s"],
+            Value::String("workspace::SaveAll".to_string())
+        );
+    }
+
+    #[gpui::test]
+    async fn an_invalid_keymap_is_left_untouched(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+
+        let fs = fs::FakeFs::new(cx.background_executor.clone());
+        let keymap_path = PathBuf::from("/root/.config/wu/keymap.json");
+        let original = "{ \"bindings\": { \"ctrl-s\": \"workspace::Save\" } }\n";
+        fs.insert_tree(
+            Path::new("/root"),
+            serde_json::json!({
+                ".config": {
+                    "wu": {
+                        "keymap.json": original
+                    }
+                }
+            }),
+        )
+        .await;
+
+        let import = translate(
+            r#"[{ "key": "ctrl+shift+p", "command": "workbench.action.showCommands" }]"#,
+        );
+        let result = import_vscode_keybindings_at(fs.clone(), &import, &keymap_path).await;
+
+        assert!(
+            result.is_err(),
+            "importing into a keymap that is not an array must fail"
+        );
+        assert_eq!(
+            fs.load(&keymap_path).await.expect("the keymap should load"),
+            original,
+            "the existing keymap must not be replaced"
+        );
     }
 
     #[test]
@@ -420,11 +563,11 @@ mod tests {
         assert_eq!(translate_context(Some("  ")), Some(String::new()));
         assert_eq!(
             translate_context(Some("editorTextFocus")),
-            Some("Editor".to_string())
+            Some("Editor && mode == full".to_string())
         );
         assert_eq!(
             translate_context(Some("editorTextFocus && !editorReadonly")),
-            Some("Editor".to_string())
+            Some("Editor && mode == full".to_string())
         );
         assert_eq!(
             translate_context(Some("terminalFocus")),
@@ -453,7 +596,7 @@ mod tests {
             vec![
                 serde_json::json!({ "bindings": { "ctrl-shift-p": "command_palette::Toggle" } }),
                 serde_json::json!({
-                    "context": "Editor",
+                    "context": "Editor && mode == full",
                     "bindings": { "ctrl-k ctrl-s": "workspace::Save" },
                 }),
             ]

@@ -478,6 +478,24 @@ fn settings_import_failure_toast(cx: &mut App) -> Entity<StatusToast> {
     )
 }
 
+fn keybindings_import_failure_toast(cx: &mut App) -> Entity<StatusToast> {
+    StatusToast::new(
+        t!("Failed to import keybindings. See log for details"),
+        cx,
+        |this, _| {
+            this.icon(
+                Icon::new(IconName::Close)
+                    .size(IconSize::Small)
+                    .color(Color::Error),
+            )
+            .action(t!("Open Log"), |window, cx| {
+                window.dispatch_action(workspace::OpenLog.boxed_clone(), cx)
+            })
+            .dismiss_button(true)
+        },
+    )
+}
+
 pub async fn handle_import_vscode_settings(
     workspace: WeakEntity<Workspace>,
     source: VsCodeSettingsSource,
@@ -616,8 +634,20 @@ async fn import_vscode_keybindings(
     let keybindings = match settings::VsCodeKeybindings::load(source, fs.clone()).await {
         Ok(keybindings) => keybindings,
         Err(error) => {
-            zlog::info!("No {source} keybindings to import: {error:?}");
-            return false;
+            if error.is_missing() {
+                zlog::info!("No {source} keybindings to import: {error:?}");
+                return false;
+            }
+
+            // The file exists but does not load. Report it, so the settings
+            // success toast is not the only thing the user sees.
+            zlog::error!("Failed to load {source} keybindings: {error:?}");
+            workspace
+                .update_in(cx, |workspace, _, cx| {
+                    workspace.toggle_status_toast(keybindings_import_failure_toast(cx), cx);
+                })
+                .ok();
+            return true;
         }
     };
 
@@ -719,22 +749,7 @@ async fn import_vscode_keybindings(
                 workspace.toggle_status_toast(toast, cx);
             }
             Err(_) => {
-                let toast = StatusToast::new(
-                    t!("Failed to import keybindings. See log for details"),
-                    cx,
-                    |this, _| {
-                        this.icon(
-                            Icon::new(IconName::Close)
-                                .size(IconSize::Small)
-                                .color(Color::Error),
-                        )
-                        .action(t!("Open Log"), |window, cx| {
-                            window.dispatch_action(workspace::OpenLog.boxed_clone(), cx)
-                        })
-                        .dismiss_button(true)
-                    },
-                );
-                workspace.toggle_status_toast(toast, cx);
+                workspace.toggle_status_toast(keybindings_import_failure_toast(cx), cx)
             }
         })
         .ok();
