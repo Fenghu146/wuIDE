@@ -62,7 +62,7 @@ jobs:
       # A cache miss in a bundle puts that job back where it was before this job
       # existed (generate-licenses installs cargo-about itself), so failing to
       # save here costs time, not the release.
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/cargo-about*
           key: cargo-about-${{ hashFiles('script/generate-licenses') }}-${{ runner.os }}-${{ runner.arch }}
@@ -113,7 +113,7 @@ jobs:
             echo "MACOS_PROVISIONING_PROFILE=$profile_path" >> "$GITHUB_ENV"
           fi
       - name: Restore the prebuilt cargo-about
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/cargo-about*
           key: cargo-about-${{ hashFiles('script/generate-licenses') }}-${{ runner.os }}-${{ runner.arch }}
@@ -183,7 +183,7 @@ jobs:
       - name: Use the stable release channel
         run: echo stable > crates/wu/RELEASE_CHANNEL
       - name: Restore the prebuilt cargo-about
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/cargo-about*
           key: cargo-about-${{ hashFiles('script/generate-licenses') }}-${{ runner.os }}-${{ runner.arch }}
@@ -213,7 +213,7 @@ jobs:
         run: Set-Content -Path crates/wu/RELEASE_CHANNEL -Value stable -NoNewline
         shell: pwsh
       - name: Restore the prebuilt cargo-about
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/cargo-about*
           key: cargo-about-${{ hashFiles('script/generate-licenses') }}-${{ runner.os }}-${{ runner.arch }}
