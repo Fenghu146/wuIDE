@@ -130,13 +130,13 @@ jobs:
       - name: Check that every string and command has its Chinese text
         if: matrix.arch == 'aarch64'
         run: script/check-translations --binary target/aarch64-apple-darwin/release/IDE
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos-${{ matrix.arch }}
           path: |
             target/${{ matrix.arch }}-apple-darwin/release/IDE-${{ matrix.arch }}.dmg
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos-${{ matrix.arch }}-dsym
           path: target/${{ matrix.arch }}-apple-darwin/release/IDE.dSYM.zip
@@ -189,7 +189,7 @@ jobs:
           key: cargo-about-${{ hashFiles('script/generate-licenses') }}-${{ runner.os }}-${{ runner.arch }}
       - name: Bundle
         run: ./script/bundle-linux
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux-${{ matrix.arch }}
           path: |
@@ -220,7 +220,7 @@ jobs:
       - name: Bundle
         run: script/bundle-windows.ps1 -Architecture x86_64
         shell: pwsh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-x86_64
           path: |
@@ -296,7 +296,7 @@ jobs:
         shell: pwsh
       # The file name inside the artifact is the asset name the client asks for,
       # and it sorts under the os/arch the bundle jobs used to upload it under.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: remote-server-${{ matrix.os }}-${{ matrix.arch }}
           path: target/wu-remote-server-${{ matrix.os }}-${{ matrix.arch }}.gz
