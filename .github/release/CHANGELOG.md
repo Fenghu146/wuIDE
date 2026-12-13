@@ -4,6 +4,10 @@ All notable user-facing changes to Wu are listed here, newest first.
 
 ## Unreleased
 
+**Security**
+
+- The DeepSeek API key is stored in the OS keychain instead of the settings file, and a key already in the file moves there on the first read
+
 **Experience**
 
 - Each agent turn now records a file checkpoint before the agent can edit; the session timeline offers "Restore files" to put the worktree back, including deleting the files that turn created (#49)

@@ -69,7 +69,7 @@ async fn deepseek_chat_offers_first_run_setup_until_dismissed(cx: &mut TestAppCo
             })
         });
     });
-    let has_key = cx.update(|cx| AgentChatSettings::get_global(cx).has_deepseek_api_key());
+    let has_key = cx.update(|cx| crate::has_deepseek_api_key(cx));
     let directory = tempfile::tempdir().expect("temporary directory");
     let store = new_store(directory.path(), cx);
     store.update(cx, |store, _| store.skip_plan_usage());

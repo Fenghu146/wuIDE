@@ -8367,7 +8367,7 @@ fn agent_chat_page() -> SettingsPage {
             SettingsPageItem::SettingItem(SettingItem {
                 title: n!("DeepSeek API Key"),
                 description: n!(
-                    "API key for the built-in DeepSeek agent. When set, it takes precedence over the DEEPSEEK_API_KEY environment variable. Leave empty to use the environment or dsh-acp's --api-key flag."
+                    "Stored in the OS keychain, not in this file. When set, it takes precedence over the DEEPSEEK_API_KEY environment variable. Leave empty to use the environment or dsh-acp's --api-key flag."
                 ),
                 field: Box::new(SettingField {
                     json_path: Some("agent_chat.deepseek_api_key"),

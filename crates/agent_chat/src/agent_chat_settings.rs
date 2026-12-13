@@ -69,11 +69,6 @@ impl AgentChatSettings {
         &self.agents
     }
 
-    pub fn has_deepseek_api_key(&self) -> bool {
-        self.deepseek_api_key.is_some()
-            || std::env::var("DEEPSEEK_API_KEY").is_ok_and(|key| !key.trim().is_empty())
-    }
-
     pub fn first_run_setup_seen(&self, kind: AgentKind) -> bool {
         match kind {
             AgentKind::Pi => self.first_run_setup_seen.pi,

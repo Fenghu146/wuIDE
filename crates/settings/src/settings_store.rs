@@ -631,11 +631,17 @@ impl SettingsStore {
         self.update_settings_file_inner(
             fs,
             Box::new(move |old_text: String, cx: AsyncApp| {
-                cx.read_global(|store: &SettingsStore, cx| {
+                let mut plaintext_key = None;
+                let new_text = cx.read_global(|store: &SettingsStore, cx| {
                     store.new_text_for_update_inner(old_text, &mut |content| {
-                        (update.take().expect("called once"))(content, cx)
+                        (update.take().expect("called once"))(content, cx);
+                        plaintext_key = crate::deepseek_key::take_from_settings(content);
                     })
-                })
+                });
+                if let Some(key) = plaintext_key {
+                    _ = cx.update(|cx| crate::deepseek_key::store(key, cx));
+                }
+                new_text
             }),
         )
     }
@@ -958,8 +964,17 @@ impl SettingsStore {
         );
 
         if let Some(settings) = settings {
+            let plaintext_key = settings
+                .content
+                .agent_chat
+                .as_ref()
+                .and_then(|agent_chat| agent_chat.deepseek_api_key.clone())
+                .filter(|key| !key.trim().is_empty());
             self.user_settings = Some(settings);
             self.recompute_values(None, cx);
+            if let Some(key) = plaintext_key {
+                crate::deepseek_key::adopt(key, cx);
+            }
         }
         return parse_result;
     }
@@ -1711,6 +1726,83 @@ mod tests {
                 buffer_font_fallbacks: content.buffer_font_fallbacks.unwrap(),
             }
         }
+    }
+
+    #[gpui::test]
+    async fn a_deepseek_key_written_through_settings_never_reaches_the_file(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.create_dir(paths::settings_file().parent().unwrap())
+            .await
+            .unwrap();
+        fs.insert_file(paths::settings_file(), b"{}".to_vec())
+            .await;
+        fs.pause_events();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let mut store = SettingsStore::new(cx, &default_settings());
+            store.watch_settings_files(fs.clone(), cx, |_, _, _| {});
+            cx.set_global(store);
+        });
+
+        let rx = cx.update(|cx| {
+            cx.global::<SettingsStore>()
+                .update_settings_file_with_completion(fs.clone(), |settings, _| {
+                    settings.agent_chat.get_or_insert_default().deepseek_api_key =
+                        Some("sk-test".to_owned());
+                })
+        });
+        assert!(rx.await.unwrap().is_ok());
+
+        let text = fs.load(paths::settings_file()).await.unwrap();
+        assert!(
+            !text.contains("sk-test"),
+            "the key reached the settings file: {text}"
+        );
+        cx.update(|cx| {
+            assert_eq!(
+                crate::deepseek_key::DeepSeekApiKey::get(cx).as_deref(),
+                Some("sk-test")
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn a_plaintext_deepseek_key_moves_out_of_the_settings_file(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.create_dir(paths::settings_file().parent().unwrap())
+            .await
+            .unwrap();
+        fs.insert_file(
+            paths::settings_file(),
+            br#"{ "agent_chat": { "deepseek_api_key": "sk-old" } }"#
+                .to_vec(),
+        )
+        .await;
+        fs.pause_events();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            <dyn Fs>::set_global(fs.clone(), cx);
+            let mut store = SettingsStore::new(cx, &default_settings());
+            store.watch_settings_files(fs.clone(), cx, |_, _, _| {});
+            cx.set_global(store);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            cx.update(|cx| crate::deepseek_key::DeepSeekApiKey::get(cx)),
+            Some("sk-old".to_owned())
+        );
+        let text = fs.load(paths::settings_file()).await.unwrap();
+        assert!(
+            !text.contains("sk-old"),
+            "the plaintext key stayed in the settings file: {text}"
+        );
     }
 
     #[gpui::test]

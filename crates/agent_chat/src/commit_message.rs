@@ -79,7 +79,7 @@ pub fn run_prompt_once(
         .collect();
     let env_loaded = crate::session::shell_env_loaded(cx);
     let checks_install = chosen.is_none();
-    let deepseek_api_key = AgentChatSettings::get_global(cx).deepseek_api_key.clone();
+    let deepseek_api_key = crate::deepseek_api_key(cx);
     let work = gpui_tokio::Tokio::spawn(cx, async move {
         env_loaded.await;
         let candidate = candidates

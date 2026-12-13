@@ -736,7 +736,7 @@ impl AgentPanel {
                 let workspace = workspace.clone();
                 let settings = AgentChatSettings::get_global(cx);
                 let agents = settings.agents().to_vec();
-                let deepseek_key_configured = settings.has_deepseek_api_key();
+                let deepseek_key_configured = crate::has_deepseek_api_key(cx);
                 Some(ContextMenu::build(window, cx, move |menu, _, _| {
                     let menu = agents.into_iter().fold(menu, |menu, kind| {
                         let workspace = workspace.clone();
