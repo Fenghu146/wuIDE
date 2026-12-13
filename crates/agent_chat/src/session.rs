@@ -1994,10 +1994,10 @@ impl AgentSession {
             cx.notify();
             return;
         }
-        // The run closed meanwhile, so this message starts one of its own. Its
-        // checkpoint replaces the one just recorded for the same turn.
+        // The run closed while the checkpoint was taken, so this message starts
+        // a run of its own with the checkpoint just recorded.
         self.run = None;
-        self.start_run(prompt, None, cx);
+        self.begin_run(prompt, cx);
     }
 
     /// Starts the agent. Only [`AgentSession::start_run`] calls this, after the
@@ -2201,6 +2201,13 @@ impl AgentSession {
                 self.start_run(prompt, None, cx);
             }
             _ => {
+                if self.starting_run {
+                    // The next turn is still taking its checkpoint. Keep the
+                    // session busy until that turn starts, so nothing reads the
+                    // worktree as idle and offers a restore in between.
+                    cx.notify();
+                    return;
+                }
                 self.working = false;
                 if !self.user_stopped {
                     self.send_next_queued(cx);

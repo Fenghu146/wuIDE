@@ -3298,3 +3298,60 @@ async fn a_turn_that_reuses_a_retained_run_takes_a_checkpoint_first(
         );
     });
 }
+
+#[gpui::test]
+async fn a_retained_run_ending_keeps_the_pending_turn_busy(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store_directory = tempfile::tempdir().expect("checkpoint store");
+    git_in(directory.path(), &["init", "--quiet"]);
+    let store = new_store(directory.path(), cx);
+    let session = store.update(cx, |store, cx| {
+        store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+    });
+    session.update(cx, |session, _| {
+        session.set_checkpoint_store(store_directory.path().to_path_buf());
+    });
+
+    session.update(cx, |session, cx| session.send_message("scenario:happy", cx));
+    run_until(cx, |cx| {
+        session.read_with(cx, |session, _| !session.is_working() && session.run.is_none())
+    });
+
+    let (steering, _steers) = tokio::sync::mpsc::channel(4);
+    let (permission, _permission) = tokio::sync::watch::channel(PermissionMode::default());
+    session.update(cx, |session, _| {
+        session.working = false;
+        session.run = Some(ActiveRun {
+            steering,
+            interrupt: CancellationToken::new(),
+            permission,
+            _events: Task::ready(()),
+        });
+    });
+
+    // The next turn starts taking its checkpoint, and the run that stayed open
+    // ends before the capture lands.
+    session.update(cx, |session, cx| {
+        session.send_message("scenario:happy", cx);
+        assert!(session.starting_run, "the turn waits for its checkpoint");
+        session.run_ended(cx);
+        assert!(
+            session.is_working(),
+            "a turn taking its checkpoint must not look idle"
+        );
+    });
+
+    run_until(cx, |cx| {
+        session.read_with(cx, |session, _| {
+            !session.is_working() && session.checkpoint_for_turn(1).is_some()
+        })
+    });
+    session.read_with(cx, |session, _| {
+        let users = session
+            .entries()
+            .iter()
+            .filter(|entry| matches!(entry, Entry::User { .. }))
+            .count();
+        assert_eq!(users, 2, "the pending turn still runs exactly once");
+    });
+}

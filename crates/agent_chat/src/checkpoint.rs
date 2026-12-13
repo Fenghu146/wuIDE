@@ -125,16 +125,18 @@ pub async fn restore(store: &Path, checkpoint: &TurnCheckpoint) -> Result<Restor
     .await?;
     let snapshot: HashSet<PathBuf> = paths_from_git(&listed).into_iter().collect();
 
-    // The files the worktree has now: tracked ones plus untracked ones that git
-    // does not ignore.
+    run(root, &git_dir, &index, &["read-tree", &checkpoint.commit]).await?;
+    run(root, &git_dir, &index, &["checkout-index", "-a", "-f"]).await?;
+
+    // Listed after the checkout puts the checkpoint's ignore rules back: a
+    // file the turn hid in `.gitignore` is only visible under the rules it
+    // added, and a file those rules already ignored is one the turn did not
+    // create.
     let current = run_project(
         root,
         &["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
     )
     .await?;
-
-    run(root, &git_dir, &index, &["read-tree", &checkpoint.commit]).await?;
-    run(root, &git_dir, &index, &["checkout-index", "-a", "-f"]).await?;
 
     let mut report = RestoreReport {
         restored: snapshot.len(),
@@ -245,6 +247,7 @@ async fn init_shadow_repo(git_dir: &Path) -> Result<()> {
             .with_context(|| format!("creating {}", parent.display()))?;
     }
     let mut command = new_command("git");
+    clear_repository_environment(&mut command);
     command
         .arg("init")
         .arg("--bare")
@@ -326,8 +329,24 @@ async fn stage_ignored_tracked(worktree: &Path, git_dir: &Path, index: &Path) ->
     }
     let mut command = shadow_command(worktree, git_dir, index);
     command.args(["add", "-f", "--"]);
+    let mut staged_any = false;
     for path in &paths {
-        command.arg(path);
+        match std::fs::symlink_metadata(worktree.join(path)) {
+            Ok(_) => {
+                command.arg(path);
+                staged_any = true;
+            }
+            // `ls-files --cached` also lists tracked files deleted from the
+            // worktree, and `add -f` fails on a path that does not exist, which
+            // would drop the whole checkpoint.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", path.display()));
+            }
+        }
+    }
+    if !staged_any {
+        return Ok(());
     }
     finish(&mut command, &["add", "-f"])
         .await
@@ -341,8 +360,28 @@ async fn run(worktree: &Path, git_dir: &Path, index: &Path, args: &[&str]) -> Re
     finish(&mut command, args).await
 }
 
+/// Git variables that point a command at another repository. The shadow
+/// repository and the project must not inherit them from whoever started WuIDE.
+const REPOSITORY_ENVIRONMENT: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+];
+
+fn clear_repository_environment(command: &mut Command) {
+    for name in REPOSITORY_ENVIRONMENT {
+        command.env_remove(name);
+    }
+}
+
 fn shadow_command(worktree: &Path, git_dir: &Path, index: &Path) -> Command {
     let mut command = new_command("git");
+    clear_repository_environment(&mut command);
     command
         .arg("--git-dir")
         .arg(git_dir)
@@ -380,6 +419,7 @@ async fn finish(command: &mut Command, args: &[&str]) -> Result<String> {
 /// Runs git against the project's own repository, read only.
 async fn run_project(worktree: &Path, args: &[&str]) -> Result<String> {
     let mut command = new_command("git");
+    clear_repository_environment(&mut command);
     command.args(args).current_dir(worktree);
     let output = command
         .output()
@@ -572,6 +612,70 @@ mod tests {
             Some("*.log\n")
         );
         assert_eq!(written(project.path(), "created.txt"), None);
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+    }
+
+    #[gpui::test]
+    async fn a_file_the_turn_hid_in_gitignore_is_removed(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+
+        let project = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        init_repo(project.path());
+        std::fs::write(project.path().join(".gitignore"), "keep.tmp\n").unwrap();
+        git(project.path(), &["add", ".gitignore"]);
+        git(project.path(), &["commit", "--quiet", "-m", "base"]);
+
+        let checkpoint = capture(store.path(), project.path(), "session-a", 0)
+            .await
+            .expect("the checkpoint is taken");
+
+        // The turn creates a file and hides it from git at the same time.
+        std::fs::write(project.path().join(".gitignore"), "keep.tmp\nnew.txt\n").unwrap();
+        std::fs::write(project.path().join("new.txt"), "new").unwrap();
+
+        let report = restore(store.path(), &checkpoint)
+            .await
+            .expect("the checkpoint is restored");
+
+        assert_eq!(
+            written(project.path(), "new.txt"),
+            None,
+            "a file only the turn's new ignore rule hid must be removed"
+        );
+        assert_eq!(
+            written(project.path(), ".gitignore").as_deref(),
+            Some("keep.tmp\n")
+        );
+        assert_eq!(report.removed, 1);
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+    }
+
+    #[gpui::test]
+    async fn a_tracked_file_deleted_before_the_capture_does_not_abort_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+
+        let project = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        init_repo(project.path());
+        std::fs::write(project.path().join(".gitignore"), "*.log\n").unwrap();
+        std::fs::write(project.path().join("secret.log"), "gone").unwrap();
+        git(project.path(), &["add", ".gitignore"]);
+        git(project.path(), &["add", "-f", "secret.log"]);
+        git(project.path(), &["commit", "--quiet", "-m", "base"]);
+        // The tracked file is gone, but the project index still lists it.
+        std::fs::remove_file(project.path().join("secret.log")).unwrap();
+
+        let checkpoint = capture(store.path(), project.path(), "session-a", 0)
+            .await
+            .expect("a deleted tracked file must not abort the checkpoint");
+
+        let report = restore(store.path(), &checkpoint)
+            .await
+            .expect("the checkpoint is restored");
+        assert_eq!(written(project.path(), "secret.log"), None);
         assert!(report.failed.is_empty(), "{:?}", report.failed);
     }
 
