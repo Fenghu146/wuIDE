@@ -3115,3 +3115,125 @@ async fn the_run_starts_only_after_the_checkpoint_is_saved(cx: &mut TestAppConte
         .expect("the first turn has a checkpoint");
     assert_eq!(checkpoint.turn, 0);
 }
+
+#[gpui::test]
+async fn a_message_sent_while_the_checkpoint_is_taken_waits(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store_directory = tempfile::tempdir().expect("checkpoint store");
+    git_in(directory.path(), &["init", "--quiet"]);
+    let store = new_store(directory.path(), cx);
+    let session = store.update(cx, |store, cx| {
+        store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+    });
+    session.update(cx, |session, _| {
+        session.set_checkpoint_store(store_directory.path().to_path_buf());
+    });
+    session.update(cx, |session, cx| {
+        session.send_message("scenario:happy", cx);
+        session.send_message("scenario:happy", cx);
+        assert_eq!(
+            session.queue().len(),
+            1,
+            "the second message must wait for the first turn"
+        );
+        assert!(
+            session.is_working(),
+            "a restore must not be offered while the checkpoint is taken"
+        );
+    });
+    let mut turns: Vec<usize> = Vec::new();
+    for _ in 0..300 {
+        cx.run_until_parked();
+        let done = session.read_with(cx, |session, _| {
+            turns = session
+                .metadata()
+                .checkpoints
+                .iter()
+                .map(|checkpoint| checkpoint.turn)
+                .collect();
+            !session.is_working() && session.queue().is_empty() && turns.contains(&1)
+        });
+        if done {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    session.read_with(cx, |session, _| {
+        let users = session
+            .entries()
+            .iter()
+            .filter(|entry| matches!(entry, Entry::User { .. }))
+            .count();
+        assert_eq!(users, 2, "both messages run");
+        assert!(
+            turns.contains(&1),
+            "the queued turn takes its own checkpoint: {turns:?}, working {}, queue {}, run {} entries {:?}",
+            session.is_working(),
+            session.queue().len(),
+            session.run.is_some(),
+            session.entries().len()
+        );
+    });
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a test reads the shadow repository"
+)]
+fn checkpoint_ref_count(shadow: &std::path::Path) -> usize {
+    let output = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(shadow)
+        .args(["for-each-ref", "refs/checkpoints"])
+        .output();
+    output
+        .map(|output| String::from_utf8_lossy(&output.stdout).lines().count())
+        .unwrap_or(0)
+}
+
+#[gpui::test]
+async fn a_stop_while_the_checkpoint_is_taken_never_starts_the_run(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store_directory = tempfile::tempdir().expect("checkpoint store");
+    git_in(directory.path(), &["init", "--quiet"]);
+    let store = new_store(directory.path(), cx);
+    let session = store.update(cx, |store, cx| {
+        store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+    });
+    session.update(cx, |session, _| {
+        session.set_checkpoint_store(store_directory.path().to_path_buf());
+    });
+    session.update(cx, |session, cx| {
+        session.send_message("scenario:happy", cx);
+        session.stop(cx);
+    });
+
+    // Wait until the capture has saved a checkpoint, then give a run that a
+    // broken order would start the time to show up.
+    let shadow = crate::checkpoint::shadow_git_dir(store_directory.path(), directory.path());
+    for _ in 0..300 {
+        cx.run_until_parked();
+        if checkpoint_ref_count(&shadow) > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for _ in 0..30 {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    session.read_with(cx, |session, _| {
+        let others = session
+            .entries()
+            .iter()
+            .filter(|entry| !matches!(entry, Entry::User { .. }))
+            .count();
+        assert_eq!(others, 0, "a stopped start must not reach the agent");
+        assert!(!session.is_working());
+        assert!(
+            session.checkpoint_for_turn(0).is_none(),
+            "a cancelled turn records no restore point"
+        );
+    });
+}

@@ -1125,6 +1125,8 @@ pub struct AgentSession {
     noticed_auto_unavailable: bool,
     languages: Arc<LanguageRegistry>,
     snapshot_before_pending: bool,
+    /// A turn is taking its checkpoint; its run has not started yet.
+    starting_run: bool,
     /// Where turn checkpoints are kept. Tests point this at a temporary folder.
     checkpoint_store: PathBuf,
     save_metadata_task: Task<()>,
@@ -1221,6 +1223,7 @@ impl AgentSession {
             noticed_auto_unavailable: false,
             languages,
             snapshot_before_pending: true,
+            starting_run: false,
             checkpoint_store: crate::checkpoint::store_root(),
             save_metadata_task: Task::ready(()),
             save_entries_task: Task::ready(()),
@@ -1648,7 +1651,9 @@ impl AgentSession {
                 .prompt_after_stop
                 .as_ref()
                 .is_some_and(|pending| is_command(pending) || is_command(&prompt));
-        if self.working && (steering_command || merging_command) {
+        // A turn that is still taking its checkpoint has no run to steer, so a
+        // new message waits instead of starting a second run on the worktree.
+        if self.starting_run || (self.working && (steering_command || merging_command)) {
             self.next_queue_id += 1;
             self.queue.insert(
                 0,
@@ -1716,6 +1721,8 @@ impl AgentSession {
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         self.prompt_after_stop = None;
+        // A turn waiting for its checkpoint must not start after this.
+        self.starting_run = false;
         self.user_stopped = true;
         let primary_running = self.run.is_some();
         if let Some(run) = &self.run {
@@ -1909,9 +1916,14 @@ impl AgentSession {
         let capture = cx.background_spawn(async move {
             crate::checkpoint::capture(&store, &worktree, &session_id, turn).await
         });
+        self.starting_run = true;
         cx.spawn(async move |this, cx| {
             let checkpoint = capture.await;
             this.update(cx, |this, cx| {
+                if !this.starting_run {
+                    // Stopped while the checkpoint was taken.
+                    return;
+                }
                 this.record_turn_checkpoint(turn, checkpoint, cx);
                 this.begin_run(prompt, cx);
             })
@@ -1923,6 +1935,7 @@ impl AgentSession {
     /// Starts the agent. Only [`AgentSession::start_run`] calls this, after the
     /// turn's checkpoint is saved.
     fn begin_run(&mut self, prompt: Prompt, cx: &mut Context<Self>) {
+        self.starting_run = false;
         self.snapshot_session_boundary(session_snapshots::SnapshotKind::BeforeSession, cx);
         self.restart_on_next_send = false;
         self.turn_prompts = 1;
