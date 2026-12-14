@@ -3592,7 +3592,7 @@ dependencies = [
  "toml 0.8.23",
  "url",
  "util",
- "wasm-encoder 0.252.0",
+ "wasm-encoder 0.254.0",
  "wasmparser 0.252.0",
  "which",
  "ztracing",
@@ -13769,16 +13769,6 @@ checksum = "990065f2fe63003fe337b932cfb5e3b80e0b4d0f5ff650e6985b1048f62c8319"
 dependencies = [
  "leb128fmt",
  "wasmparser 0.244.0",
-]
-
-[[package]]
-name = "wasm-encoder"
-version = "0.252.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8185ae345fa5687c054626ff9a50e7089797a343d9904d1dc9820eb4c4d3196f"
-dependencies = [
- "leb128fmt",
- "wasmparser 0.252.0",
 ]
 
 [[package]]
