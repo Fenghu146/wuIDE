@@ -44,4 +44,5 @@ gpui = { workspace = true, features = ["test-support"] }
 
 indoc.workspace = true
 pretty_assertions.workspace = true
+tempfile.workspace = true
 unindent.workspace = true

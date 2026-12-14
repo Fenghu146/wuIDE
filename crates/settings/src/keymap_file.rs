@@ -907,7 +907,16 @@ impl KeymapFile {
     }
 
     pub async fn load_keymap_file(fs: &Arc<dyn Fs>) -> Result<String> {
-        match fs.load(paths::keymap_file()).await {
+        Self::load_keymap_file_at(fs, paths::keymap_file()).await
+    }
+
+    /// Reads the given keymap file, or returns the initial keymap content when
+    /// it does not exist yet.
+    pub(crate) async fn load_keymap_file_at(
+        fs: &Arc<dyn Fs>,
+        path: &std::path::Path,
+    ) -> Result<String> {
+        match fs.load(path).await {
             result @ Ok(_) => result,
             Err(err) => {
                 if let Some(e) = err.downcast_ref::<std::io::Error>()

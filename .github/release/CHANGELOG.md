@@ -10,6 +10,7 @@ All notable user-facing changes to Wu are listed here, newest first.
 
 **Experience**
 
+- Importing settings from VS Code or Cursor now also imports the keybindings from `keybindings.json`, appends them to the keymap, and names the bindings that have no Wu equivalent in the log; a user with only `keybindings.json` gets them too (#52)
 - Each agent turn now records a file checkpoint before the agent can edit; the session timeline offers "Restore files" to put the worktree back, including deleting the files that turn created (#49)
 
 **Fixes**

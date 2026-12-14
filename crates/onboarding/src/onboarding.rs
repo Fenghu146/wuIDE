@@ -460,6 +460,42 @@ fn go_to_welcome_page(cx: &mut App) {
     });
 }
 
+fn settings_import_failure_toast(cx: &mut App) -> Entity<StatusToast> {
+    StatusToast::new(
+        t!("Failed to import settings. See log for details"),
+        cx,
+        |this, _| {
+            this.icon(
+                Icon::new(IconName::Close)
+                    .size(IconSize::Small)
+                    .color(Color::Error),
+            )
+            .action(t!("Open Log"), |window, cx| {
+                window.dispatch_action(workspace::OpenLog.boxed_clone(), cx)
+            })
+            .dismiss_button(true)
+        },
+    )
+}
+
+fn keybindings_import_failure_toast(cx: &mut App) -> Entity<StatusToast> {
+    StatusToast::new(
+        t!("Failed to import keybindings. See log for details"),
+        cx,
+        |this, _| {
+            this.icon(
+                Icon::new(IconName::Close)
+                    .size(IconSize::Small)
+                    .color(Color::Error),
+            )
+            .action(t!("Open Log"), |window, cx| {
+                window.dispatch_action(workspace::OpenLog.boxed_clone(), cx)
+            })
+            .dismiss_button(true)
+        },
+    )
+}
+
 pub async fn handle_import_vscode_settings(
     workspace: WeakEntity<Workspace>,
     source: VsCodeSettingsSource,
@@ -472,17 +508,37 @@ pub async fn handle_import_vscode_settings(
     let vscode_settings =
         match settings::VsCodeSettings::load_user_settings(source, fs.clone()).await {
             Ok(vscode_settings) => vscode_settings,
-            Err(err) => {
-                zlog::error!("{err:?}");
-                let _ = cx.prompt(
-                    gpui::PromptLevel::Info,
-                    &t!(
-                        "Could not find or load a {source} settings file",
-                        source = source
-                    ),
-                    None,
-                    &[PromptButton::ok(t!("OK"))],
-                );
+            Err(error) => {
+                if !error.is_missing() {
+                    // The file exists but does not load. This is the failure the
+                    // user must see, not a keybindings-only setup.
+                    zlog::error!("Failed to load {source} settings: {error:?}");
+                    workspace
+                        .update_in(cx, |workspace, _, cx| {
+                            workspace.toggle_status_toast(settings_import_failure_toast(cx), cx);
+                        })
+                        .ok();
+                    return;
+                }
+
+                // The two files are independent: a user can have
+                // `keybindings.json` without `settings.json`, and those
+                // keybindings must still come across. Only report a missing
+                // settings file when there is no keybindings file either.
+                zlog::info!("No {source} settings file to import");
+                let found_keybindings =
+                    import_vscode_keybindings(workspace, source, skip_prompt, fs, cx, false).await;
+                if !found_keybindings {
+                    let _ = cx.prompt(
+                        gpui::PromptLevel::Info,
+                        &t!(
+                            "Could not find or load a {source} settings file",
+                            source = source
+                        ),
+                        None,
+                        &[PromptButton::ok(t!("OK"))],
+                    );
+                }
                 return;
             }
         };
@@ -512,7 +568,7 @@ pub async fn handle_import_vscode_settings(
         let path = vscode_settings.path.clone();
         let result_channel = cx
             .global::<SettingsStore>()
-            .import_vscode_settings(fs, vscode_settings);
+            .import_vscode_settings(fs.clone(), vscode_settings);
         zlog::info!("Imported {source} settings from {}", path.display());
         result_channel
     }) else {
@@ -520,6 +576,7 @@ pub async fn handle_import_vscode_settings(
     };
 
     let result = result_channel.await;
+    let settings_imported = result.is_ok();
     workspace
         .update_in(cx, |workspace, _, cx| match result {
             Ok(_) => {
@@ -548,26 +605,156 @@ pub async fn handle_import_vscode_settings(
                 });
                 workspace.toggle_status_toast(confirmation_toast, cx);
             }
+            Err(_) => workspace.toggle_status_toast(settings_import_failure_toast(cx), cx),
+        })
+        .ok();
+
+    if settings_imported {
+        import_vscode_keybindings(workspace, source, skip_prompt, fs, cx, true).await;
+    }
+}
+
+/// Imports the keybindings of the same editor.
+///
+/// The imported sections are appended to the user keymap, so bindings the user
+/// already has keep working, and the file watcher applies the new keymap
+/// without a restart.
+///
+/// `settings_imported` only changes the wording of the prompt and whether an
+/// empty result is reported: this also runs when there was no settings file.
+/// Returns false when the editor has no keybindings file at all.
+async fn import_vscode_keybindings(
+    workspace: WeakEntity<Workspace>,
+    source: VsCodeSettingsSource,
+    skip_prompt: bool,
+    fs: Arc<dyn Fs>,
+    cx: &mut AsyncWindowContext,
+    settings_imported: bool,
+) -> bool {
+    let keybindings = match settings::VsCodeKeybindings::load(source, fs.clone()).await {
+        Ok(keybindings) => keybindings,
+        Err(error) => {
+            if error.is_missing() {
+                zlog::info!("No {source} keybindings to import: {error:?}");
+                return false;
+            }
+
+            // The file exists but does not load. Report it, so the settings
+            // success toast is not the only thing the user sees.
+            zlog::error!("Failed to load {source} keybindings: {error:?}");
+            workspace
+                .update_in(cx, |workspace, _, cx| {
+                    workspace.toggle_status_toast(keybindings_import_failure_toast(cx), cx);
+                })
+                .ok();
+            return true;
+        }
+    };
+
+    let import = keybindings.translate();
+    for unmapped in &import.unmapped {
+        zlog::info!("Skipped {source} keybinding {unmapped}");
+    }
+
+    let binding_count = import.binding_count();
+    let skipped = import.unmapped.len();
+
+    if binding_count == 0 {
+        // Nothing came across. After a settings import this stays quiet, as it
+        // did before. Without a settings import it is the whole result, so say
+        // it instead of leaving the user with no feedback.
+        if !settings_imported {
+            workspace
+                .update_in(cx, |workspace, _, cx| {
+                    let toast = StatusToast::new(
+                        t!(
+                            "No {source} keybindings could be imported; see the log for details",
+                            source = source
+                        ),
+                        cx,
+                        |this, _| {
+                            this.icon(
+                                Icon::new(IconName::Close)
+                                    .size(IconSize::Small)
+                                    .color(Color::Error),
+                            )
+                            .dismiss_button(true)
+                        },
+                    );
+                    workspace.toggle_status_toast(toast, cx);
+                })
+                .ok();
+        }
+        return true;
+    }
+
+    if !skip_prompt {
+        let prompt = cx.prompt(
+            gpui::PromptLevel::Info,
+            &if settings_imported {
+                t!(
+                    "Import {count} keybindings from {source} as well?",
+                    count = binding_count,
+                    source = source
+                )
+            } else {
+                t!(
+                    "Import {count} keybindings from {source}?",
+                    count = binding_count,
+                    source = source
+                )
+            },
+            None,
+            &[
+                PromptButton::new(t!("Import")),
+                PromptButton::cancel(t!("Cancel")),
+            ],
+        );
+        let result = cx.spawn(async move |_| prompt.await.ok()).await;
+        if result != Some(0) {
+            return true;
+        }
+    }
+
+    let result = settings::import_vscode_keybindings(fs, &import).await;
+    if let Err(error) = &result {
+        zlog::error!("Failed to import {source} keybindings: {error:?}");
+    }
+
+    workspace
+        .update_in(cx, |workspace, _, cx| match result {
+            Ok(()) => {
+                let message = if skipped == 0 {
+                    t!(
+                        "Imported {count} keybindings from {source}.",
+                        count = binding_count,
+                        source = source
+                    )
+                } else {
+                    t!(
+                        "Imported {count} keybindings from {source}. {skipped} had no Wu equivalent; see the log for details.",
+                        count = binding_count,
+                        source = source,
+                        skipped = skipped
+                    )
+                };
+                let toast = StatusToast::new(message, cx, |this, _| {
+                    this.icon(
+                        Icon::new(IconName::Check)
+                            .size(IconSize::Small)
+                            .color(Color::Success),
+                    )
+                    .dismiss_button(true)
+                });
+                workspace.toggle_status_toast(toast, cx);
+            }
             Err(_) => {
-                let error_toast = StatusToast::new(
-                    t!("Failed to import settings. See log for details"),
-                    cx,
-                    |this, _| {
-                        this.icon(
-                            Icon::new(IconName::Close)
-                                .size(IconSize::Small)
-                                .color(Color::Error),
-                        )
-                        .action(t!("Open Log"), |window, cx| {
-                            window.dispatch_action(workspace::OpenLog.boxed_clone(), cx)
-                        })
-                        .dismiss_button(true)
-                    },
-                );
-                workspace.toggle_status_toast(error_toast, cx);
+                workspace.toggle_status_toast(keybindings_import_failure_toast(cx), cx)
             }
         })
         .ok();
+
+    true
 }
 
 #[derive(Default, Copy, Clone)]

@@ -1,5 +1,5 @@
 use crate::*;
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::Context as _;
 use collections::HashMap;
 use fs::Fs;
 use gpui::Rgba;
@@ -7,7 +7,7 @@ use paths::{cursor_settings_file_paths, vscode_settings_file_paths};
 use serde_json::{Map, Value};
 use std::{
     num::{NonZeroU32, NonZeroUsize},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -26,6 +26,42 @@ impl std::fmt::Display for VsCodeSettingsSource {
     }
 }
 
+/// Why a settings file could not be imported.
+#[derive(Debug)]
+pub enum VsCodeSettingsLoadError {
+    /// The editor has no settings file at all.
+    Missing { paths: Vec<PathBuf> },
+    /// A settings file exists, but it could not be read or parsed.
+    Broken(anyhow::Error),
+}
+
+impl std::fmt::Display for VsCodeSettingsLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VsCodeSettingsLoadError::Missing { paths } => write!(
+                f,
+                "No settings file found, expected to find it in one of the following paths:\n{}",
+                paths
+                    .iter()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+            VsCodeSettingsLoadError::Broken(error) => write!(f, "{error:#}"),
+        }
+    }
+}
+
+impl VsCodeSettingsLoadError {
+    /// True when the editor has no settings file, so only keybindings can be
+    /// imported. A file that exists but does not load is not missing.
+    pub fn is_missing(&self) -> bool {
+        matches!(self, VsCodeSettingsLoadError::Missing { .. })
+    }
+}
+
+impl std::error::Error for VsCodeSettingsLoadError {}
+
 pub struct VsCodeSettings {
     pub source: VsCodeSettingsSource,
     pub path: Arc<Path>,
@@ -34,7 +70,7 @@ pub struct VsCodeSettings {
 
 impl VsCodeSettings {
     #[cfg(any(test, feature = "test-support"))]
-    pub fn from_str(content: &str, source: VsCodeSettingsSource) -> Result<Self> {
+    pub fn from_str(content: &str, source: VsCodeSettingsSource) -> anyhow::Result<Self> {
         Ok(Self {
             source,
             path: Path::new("/example-path/Code/User/settings.json").into(),
@@ -42,11 +78,26 @@ impl VsCodeSettings {
         })
     }
 
-    pub async fn load_user_settings(source: VsCodeSettingsSource, fs: Arc<dyn Fs>) -> Result<Self> {
+    pub async fn load_user_settings(
+        source: VsCodeSettingsSource,
+        fs: Arc<dyn Fs>,
+    ) -> std::result::Result<Self, VsCodeSettingsLoadError> {
         let candidate_paths = match source {
             VsCodeSettingsSource::VsCode => vscode_settings_file_paths(),
             VsCodeSettingsSource::Cursor => cursor_settings_file_paths(),
         };
+        Self::load_from_paths(candidate_paths, source, fs).await
+    }
+
+    /// Loads the last settings file found among `candidate_paths`.
+    ///
+    /// `load_user_settings` passes the per-user locations. Tests pass their own
+    /// paths, so an in-memory filesystem can hold the settings file.
+    pub async fn load_from_paths(
+        candidate_paths: Vec<PathBuf>,
+        source: VsCodeSettingsSource,
+        fs: Arc<dyn Fs>,
+    ) -> std::result::Result<Self, VsCodeSettingsLoadError> {
         let mut path = None;
         for candidate_path in candidate_paths.iter() {
             if fs.is_file(candidate_path).await {
@@ -54,29 +105,30 @@ impl VsCodeSettings {
             }
         }
         let Some(path) = path else {
-            return Err(anyhow!(
-                "No settings file found, expected to find it in one of the following paths:\n{}",
-                candidate_paths
-                    .into_iter()
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            ));
+            return Err(VsCodeSettingsLoadError::Missing {
+                paths: candidate_paths,
+            });
         };
-        let content = fs.load(&path).await.with_context(|| {
-            format!(
-                "Error loading {} settings file from {}",
-                source,
-                path.display()
-            )
-        })?;
-        let content = serde_json_lenient::from_str(&content).with_context(|| {
-            format!(
-                "Error parsing {} settings file from {}",
-                source,
-                path.display()
-            )
-        })?;
+        let content = fs
+            .load(&path)
+            .await
+            .with_context(|| {
+                format!(
+                    "Error loading {} settings file from {}",
+                    source,
+                    path.display()
+                )
+            })
+            .map_err(VsCodeSettingsLoadError::Broken)?;
+        let content = serde_json_lenient::from_str(&content)
+            .with_context(|| {
+                format!(
+                    "Error parsing {} settings file from {}",
+                    source,
+                    path.display()
+                )
+            })
+            .map_err(VsCodeSettingsLoadError::Broken)?;
         Ok(Self {
             source,
             path: path.into(),
@@ -1171,6 +1223,71 @@ fn skip_default<T: Default + PartialEq>(value: T) -> Option<T> {
 mod tests {
     use super::*;
     use crate::settings_content::merge_from::MergeFrom;
+    use anyhow::Result;
+    use fs::FakeFs;
+
+    #[gpui::test]
+    async fn a_settings_file_that_does_not_parse_is_not_a_missing_one(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+
+        let fs = FakeFs::new(cx.background_executor.clone());
+        let settings_path = PathBuf::from("/root/.config/Code/User/settings.json");
+        fs.insert_tree(
+            Path::new("/root"),
+            serde_json::json!({
+                ".config": {
+                    "Code": {
+                        "User": {
+                            "settings.json": "{ \"editor.fontSize\": "
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+
+        let error = match VsCodeSettings::load_from_paths(
+            vec![settings_path],
+            VsCodeSettingsSource::VsCode,
+            fs,
+        )
+        .await
+        {
+            Ok(_) => panic!("a settings file that does not parse must not load"),
+            Err(error) => error,
+        };
+
+        assert!(
+            !error.is_missing(),
+            "the import must report a failed settings import, not start the keybindings-only flow: {error}"
+        );
+        assert!(matches!(error, VsCodeSettingsLoadError::Broken(_)));
+        assert!(
+            error.to_string().contains("Error parsing"),
+            "the error should name the broken file: {error}"
+        );
+    }
+
+    #[gpui::test]
+    async fn no_settings_file_is_missing(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+
+        let fs = FakeFs::new(cx.background_executor.clone());
+        let error = match VsCodeSettings::load_from_paths(
+            vec![PathBuf::from("/root/.config/Code/User/settings.json")],
+            VsCodeSettingsSource::VsCode,
+            fs,
+        )
+        .await
+        {
+            Ok(_) => panic!("a missing settings file must not load"),
+            Err(error) => error,
+        };
+
+        assert!(error.is_missing());
+    }
 
     fn imported_reduce_motion(content: &str) -> Option<ReduceMotionMode> {
         VsCodeSettings::from_str(content, VsCodeSettingsSource::VsCode)
