@@ -324,7 +324,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Fetch tags for the changelog link
         run: git fetch --quiet --tags --force --depth=1 origin
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
