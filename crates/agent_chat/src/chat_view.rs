@@ -219,6 +219,8 @@ pub struct ChatView {
     _background_tick: Task<()>,
     search: search::SearchState,
     outline_hover: Option<usize>,
+    /// The worktree's restore flag, looked up once for every frame.
+    restore_state: crate::checkpoint::RestoreState,
     timeline_hover: Option<usize>,
     timeline_selection: Option<usize>,
     expanded_work: HashSet<usize>,
@@ -361,6 +363,7 @@ impl ChatView {
                 }
             }),
         ];
+        let restore_state = crate::checkpoint::restore_state(&session.read(cx).metadata().cwd);
         let mut view = Self {
             session,
             subagent,
@@ -420,6 +423,7 @@ impl ChatView {
             _background_tick: Task::ready(()),
             search: Default::default(),
             outline_hover: None,
+            restore_state,
             timeline_hover: None,
             timeline_selection: None,
             expanded_work: HashSet::default(),

@@ -1955,6 +1955,7 @@ impl AgentSession {
         let worktree = self.metadata.cwd.clone();
         let session_id = self.metadata.id.clone();
         let store = self.checkpoint_store.clone();
+        let restore_root = worktree.clone();
         let capture = cx.background_spawn(async move {
             crate::checkpoint::capture(&store, &worktree, &session_id, turn).await
         });
@@ -1963,6 +1964,9 @@ impl AgentSession {
         self.starting_run = true;
         cx.spawn(async move |this, cx| {
             let checkpoint = capture.await;
+            // A restore in any chat of this worktree writes the same files, so
+            // this turn waits for it to reach its terminal outcome.
+            crate::checkpoint::wait_until_no_restore(&restore_root).await;
             this.update(cx, |this, cx| {
                 if this.deleted || this.start_generation != generation {
                     // Stopped, replaced by a newer turn, or closed while the

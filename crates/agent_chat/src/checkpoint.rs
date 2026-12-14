@@ -12,7 +12,11 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::UNIX_EPOCH,
 };
 use time::OffsetDateTime;
 use util::command::{Command, new_command};
@@ -29,7 +33,27 @@ pub struct TurnCheckpoint {
     pub commit: String,
     /// The worktree root the checkpoint was taken in.
     pub root: PathBuf,
+    /// The checkout that held `root` when the checkpoint was taken. A restore
+    /// refuses when another repository or worktree sits there now. Checkpoints
+    /// saved before this was recorded have none.
+    #[serde(default)]
+    pub checkout: Option<CheckoutId>,
     pub at: i64,
+}
+
+/// The checkout that holds one worktree root.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckoutId {
+    /// Canonical path of the worktree's git directory.
+    pub git_dir: PathBuf,
+    /// When that directory was made, in nanoseconds since the Unix epoch, if
+    /// the filesystem reports it. A replacement checkout has another value.
+    pub created: Option<u64>,
+    /// The token in the checkout's identity file. Filesystems that do not say
+    /// when a folder was made still have this, and a replacement checkout has
+    /// none or another token.
+    #[serde(default)]
+    pub token: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -92,10 +116,19 @@ pub async fn capture(
 
     prune(&root, &git_dir, &index, session_id).await;
 
+    let checkout = match checkout_id(&root, true).await {
+        Ok(checkout) => Some(checkout),
+        Err(error) => {
+            log::info!("checkpoint without a checkout identity: {error:#}");
+            None
+        }
+    };
+
     Ok(TurnCheckpoint {
         turn,
         commit,
         root,
+        checkout,
         at: OffsetDateTime::now_utc().unix_timestamp(),
     })
 }
@@ -103,9 +136,14 @@ pub async fn capture(
 /// Puts every file back the way it was when `checkpoint` was taken.
 pub async fn restore(store: &Path, checkpoint: &TurnCheckpoint) -> Result<RestoreReport> {
     let root = &checkpoint.root;
+    // One lease per worktree, shared by every chat: a second restore of the
+    // same files waits for this one to reach its terminal outcome, and a turn
+    // that is about to start waits here too.
+    let _lease = RestoreLease::acquire(root).await;
     if !shadow_git_dir(store, root).is_dir() {
         bail!("no checkpoint store for {}", root.to_string_lossy());
     }
+    ensure_same_checkout(root, checkpoint).await?;
     let operation = Operation::begin(store, root).await;
     let git_dir = operation.git_dir.clone();
     let index = operation.index.clone();
@@ -309,6 +347,185 @@ fn repo_lock(git_dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
+/// The gate of one worktree: the lease a restore holds, and a flag every chat
+/// can read while it is held.
+struct WorktreeGate {
+    lease: Arc<tokio::sync::Mutex<()>>,
+    restoring: Arc<AtomicBool>,
+}
+
+fn worktree_gate(root: &Path) -> Arc<WorktreeGate> {
+    static GATES: OnceLock<Mutex<HashMap<PathBuf, Arc<WorktreeGate>>>> = OnceLock::new();
+    let gates = GATES.get_or_init(Default::default);
+    let mut gates = gates
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    gates
+        .entry(gate_key(root))
+        .or_insert_with(|| {
+            Arc::new(WorktreeGate {
+                lease: Arc::new(tokio::sync::Mutex::new(())),
+                restoring: Arc::new(AtomicBool::new(false)),
+            })
+        })
+        .clone()
+}
+
+/// The name of a worktree, so two spellings of one folder share a gate.
+fn gate_key(root: &Path) -> PathBuf {
+    std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
+/// A worktree's restore lease.
+///
+/// Only one restore writes a worktree at a time, whichever chat asks for it,
+/// and the lease is held until that restore reaches its terminal outcome.
+pub struct RestoreLease {
+    _lease: tokio::sync::OwnedMutexGuard<()>,
+    restoring: Arc<AtomicBool>,
+}
+
+impl RestoreLease {
+    /// Takes the lease, waiting while another restore holds it.
+    pub async fn acquire(root: &Path) -> RestoreLease {
+        let gate = worktree_gate(root);
+        let lease = gate.lease.clone().lock_owned().await;
+        gate.restoring.store(true, Ordering::SeqCst);
+        RestoreLease {
+            _lease: lease,
+            restoring: gate.restoring.clone(),
+        }
+    }
+}
+
+impl Drop for RestoreLease {
+    fn drop(&mut self) {
+        self.restoring.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Reads whether a restore writes one worktree, without looking the worktree
+/// up again.
+#[derive(Clone)]
+pub struct RestoreState(Arc<WorktreeGate>);
+
+impl RestoreState {
+    /// True while a restore writes the worktree, from any chat in this app.
+    pub fn in_progress(&self) -> bool {
+        self.0.restoring.load(Ordering::SeqCst)
+    }
+}
+
+/// Looks `root` up once, so a view can ask every frame without another lookup.
+pub fn restore_state(root: &Path) -> RestoreState {
+    RestoreState(worktree_gate(root))
+}
+
+/// True while a restore writes `root`, from any chat in this app.
+pub fn restore_in_progress(root: &Path) -> bool {
+    restore_state(root).in_progress()
+}
+
+/// Waits until no restore writes `root`, then returns without keeping a lease.
+pub async fn wait_until_no_restore(root: &Path) {
+    drop(RestoreLease::acquire(root).await);
+}
+
+/// Names the checkout that holds `root` now.
+async fn checkout_id(root: &Path, record: bool) -> Result<CheckoutId> {
+    let git_dir = run_project(root, &["rev-parse", "--absolute-git-dir"]).await?;
+    let git_dir = PathBuf::from(git_dir.trim());
+    let git_dir = std::fs::canonicalize(&git_dir).unwrap_or(git_dir);
+    let created = std::fs::metadata(&git_dir)
+        .with_context(|| format!("reading {}", git_dir.display()))?
+        .created()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|age| u64::try_from(age.as_nanos()).unwrap_or(u64::MAX));
+    let token = checkout_token(&git_dir, record);
+    Ok(CheckoutId {
+        git_dir,
+        created,
+        token,
+    })
+}
+
+/// The file in a git directory that names this checkout. Only a capture makes
+/// it: a restore reads it and never writes into a checkout it does not know.
+const CHECKOUT_TOKEN_FILE: &str = "wuide-checkout";
+
+fn checkout_token(git_dir: &Path, record: bool) -> Option<String> {
+    let path = git_dir.join(CHECKOUT_TOKEN_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text.trim().to_string()).filter(|token| !token.is_empty()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && record => {
+            let token = uuid::Uuid::new_v4().to_string();
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    if let Err(error) = std::io::Write::write_all(&mut file, token.as_bytes()) {
+                        log::info!("could not write {}: {error}", path.display());
+                        return None;
+                    }
+                    Some(token)
+                }
+                // Another capture of the same checkout wrote it first.
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    checkout_token(git_dir, false)
+                }
+                Err(error) => {
+                    log::info!("could not write {}: {error}", path.display());
+                    None
+                }
+            }
+        }
+        Err(error) => {
+            log::debug!("could not read {}: {error}", path.display());
+            None
+        }
+    }
+}
+
+/// Refuses the restore when another repository or worktree now holds the root.
+async fn ensure_same_checkout(root: &Path, checkpoint: &TurnCheckpoint) -> Result<()> {
+    let Some(expected) = &checkpoint.checkout else {
+        // Taken before checkouts were recorded; the path is all there is.
+        return Ok(());
+    };
+    let current = checkout_id(root, false).await?;
+    if same_checkout(expected, &current) {
+        return Ok(());
+    }
+    bail!(
+        "the checkpoint belongs to another checkout, so {} is left alone",
+        root.to_string_lossy()
+    )
+}
+
+fn same_checkout(expected: &CheckoutId, current: &CheckoutId) -> bool {
+    if expected.git_dir != current.git_dir {
+        return false;
+    }
+    // A creation time decides when both sides have one. It does not on
+    // filesystems that do not report it, so the token decides there.
+    if let (Some(expected), Some(current)) = (expected.created, current.created)
+        && expected != current
+    {
+        return false;
+    }
+    match (&expected.token, &current.token) {
+        (Some(expected), Some(current)) => expected == current,
+        // The checkout had no identity file, so the creation time above is all
+        // there is.
+        (None, _) => true,
+        // The identity file is gone: another checkout sits in the folder now.
+        (Some(_), None) => false,
+    }
+}
+
 /// Adds the files the project tracks but its `.gitignore` matches, so they are
 /// in the snapshot and a restore leaves them alone.
 async fn stage_ignored_tracked(worktree: &Path, git_dir: &Path, index: &Path) -> Result<()> {
@@ -480,6 +697,7 @@ fn safe_join(root: &Path, path: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::FutureExt as _;
 
     #[allow(
         clippy::disallowed_methods,
@@ -677,6 +895,166 @@ mod tests {
             .expect("the checkpoint is restored");
         assert_eq!(written(project.path(), "secret.log"), None);
         assert!(report.failed.is_empty(), "{:?}", report.failed);
+    }
+
+    #[gpui::test]
+    async fn the_worktree_lease_lets_one_restore_run_at_a_time(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+
+        let project = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        init_repo(project.path());
+        std::fs::write(project.path().join("a.txt"), "before").unwrap();
+        let checkpoint = capture(store.path(), project.path(), "session-a", 0)
+            .await
+            .expect("the checkpoint is taken");
+        std::fs::write(project.path().join("a.txt"), "after").unwrap();
+
+        // Another chat of the same worktree holds the lease.
+        let lease = RestoreLease::acquire(project.path()).await;
+        assert!(
+            restore_in_progress(project.path()),
+            "every chat can see that a restore runs"
+        );
+        let mut second = Box::pin(RestoreLease::acquire(project.path()));
+        assert!(
+            second.as_mut().now_or_never().is_none(),
+            "a second restore must wait while the worktree lease is taken"
+        );
+        drop(second);
+
+        // A restore on another thread has time to run, but the lease must keep
+        // it off the files.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let store_path = store.path().to_path_buf();
+        let checkpoint_for_thread = checkpoint.clone();
+        let worker = std::thread::spawn(move || {
+            let report = futures::executor::block_on(restore(&store_path, &checkpoint_for_thread));
+            let _ = sender.send(report);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        assert_eq!(
+            written(project.path(), "a.txt").as_deref(),
+            Some("after"),
+            "a restore must not write while another chat holds the lease"
+        );
+
+        drop(lease);
+        let report = receiver
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the restore finishes once the lease is free")
+            .expect("the restore runs");
+        worker.join().ok();
+        assert!(
+            !restore_in_progress(project.path()),
+            "the lease is free again once the restore ends"
+        );
+        assert_eq!(written(project.path(), "a.txt").as_deref(), Some("before"));
+        assert_eq!(report.restored, 1);
+    }
+
+    #[gpui::test]
+    async fn a_turn_start_waits_for_the_lease(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+
+        let project = tempfile::tempdir().unwrap();
+
+        // A turn start uses the same wait, so it cannot begin while a restore
+        // holds the worktree.
+        let lease = RestoreLease::acquire(project.path()).await;
+        let mut waiting = Box::pin(wait_until_no_restore(project.path()));
+        assert!(
+            waiting.as_mut().now_or_never().is_none(),
+            "a turn must not start while a restore holds the lease"
+        );
+
+        drop(lease);
+        assert!(
+            waiting.as_mut().now_or_never().is_some(),
+            "the turn starts once the restore ends"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_checkpoint_from_another_checkout_is_not_restored(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+
+        let project = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        init_repo(project.path());
+        std::fs::write(project.path().join("a.txt"), "before").unwrap();
+        let checkpoint = capture(store.path(), project.path(), "session-a", 0)
+            .await
+            .expect("the checkpoint is taken");
+        assert!(
+            checkpoint.checkout.is_some(),
+            "a checkpoint names the checkout it was taken in"
+        );
+
+        // Another repository takes over the same path.
+        std::fs::remove_dir_all(project.path().join(".git")).unwrap();
+        init_repo(project.path());
+        std::fs::write(project.path().join("a.txt"), "someone else's work").unwrap();
+
+        let error = restore(store.path(), &checkpoint)
+            .await
+            .expect_err("a restore must refuse another checkout");
+        assert!(
+            error.to_string().contains("another checkout"),
+            "{error:#}"
+        );
+        assert_eq!(
+            written(project.path(), "a.txt").as_deref(),
+            Some("someone else's work"),
+            "the other checkout's files must stay as they are"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_checkpoint_without_a_creation_time_still_refuses_another_checkout(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+
+        let project = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        init_repo(project.path());
+        std::fs::write(project.path().join("a.txt"), "before").unwrap();
+        let mut checkpoint = capture(store.path(), project.path(), "session-a", 0)
+            .await
+            .expect("the checkpoint is taken");
+        // A filesystem that does not say when the git folder was made.
+        let checkout = checkpoint.checkout.as_mut().unwrap();
+        checkout.created = None;
+        assert!(
+            checkout.token.is_some(),
+            "the checkout has an identity file of its own"
+        );
+
+        restore(store.path(), &checkpoint)
+            .await
+            .expect("the same checkout is restored without a creation time");
+        assert_eq!(written(project.path(), "a.txt").as_deref(), Some("before"));
+
+        // Another repository takes over the same path.
+        std::fs::write(project.path().join("a.txt"), "someone else's work").unwrap();
+        std::fs::remove_dir_all(project.path().join(".git")).unwrap();
+        init_repo(project.path());
+
+        let error = restore(store.path(), &checkpoint)
+            .await
+            .expect_err("a restore must refuse another checkout");
+        assert!(
+            error.to_string().contains("another checkout"),
+            "{error:#}"
+        );
+        assert_eq!(
+            written(project.path(), "a.txt").as_deref(),
+            Some("someone else's work"),
+            "the other checkout's files must stay as they are"
+        );
     }
 
     #[gpui::test]
