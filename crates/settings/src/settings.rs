@@ -1,5 +1,6 @@
 mod base_keymap_setting;
 mod content_into_gpui;
+pub mod deepseek_key;
 mod editable_setting_control;
 mod editorconfig_store;
 mod granted_write_path;
@@ -129,6 +130,12 @@ util::fs_embed! {
 pub fn init(cx: &mut App) {
     let settings = SettingsStore::new(cx, &default_settings());
     cx.set_global(settings);
+    if cx.try_global::<deepseek_key::DeepSeekApiKey>().is_none() {
+        cx.set_global(deepseek_key::DeepSeekApiKey::default());
+    }
+    // The GUI app calls this once at startup (`crates/wu/src/main.rs`), so the
+    // keychain read always runs before an agent can ask for the key.
+    deepseek_key::load(cx);
     SettingsStore::observe_active_settings_profile_name(cx).detach();
 }
 

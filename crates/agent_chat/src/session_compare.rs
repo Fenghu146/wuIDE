@@ -110,7 +110,7 @@ impl AgentSession {
     ) {
         let settings = self.metadata.settings.clone();
         let cwd = self.metadata.cwd.to_string_lossy().into_owned();
-        let deepseek_api_key = AgentChatSettings::get_global(cx).deepseek_api_key.clone();
+        let deepseek_api_key = crate::deepseek_api_key(cx);
         let auto_compact_tokens = self.auto_compact_tokens(cx);
         let chrome = AgentChatSettings::get_global(cx).claude_in_chrome;
         for (kind, harness) in kinds.into_iter().zip(harnesses) {

@@ -354,7 +354,7 @@ impl ChatView {
             }),
             cx.observe_global::<SettingsStore>(|this, cx| {
                 if this.first_run_setup_prompt == Some(AgentKind::DeepSeek)
-                    && AgentChatSettings::get_global(cx).has_deepseek_api_key()
+                    && crate::has_deepseek_api_key(cx)
                 {
                     this.first_run_setup_prompt = None;
                     cx.notify();

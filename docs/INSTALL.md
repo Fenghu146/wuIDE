@@ -91,6 +91,12 @@ The installer registers the app as WuIDE but keeps the identifier the earlier Wu
 
 `script/uninstall.sh` in this repository removes the app, the `ide` and `wu` command shims, and — after asking — your preferences. It handles both the current WuIDE install and older Wu installs.
 
+## DeepSeek API key storage
+
+The DeepSeek key that you enter in Settings → Agent Chat is stored in the operating system keychain: macOS Keychain, Windows Credential Manager, or Secret Service on Linux. The keychain entry uses `https://api.deepseek.com` as its address and `deepseek` as its account name. The key is not written to the settings file.
+
+If the settings file already has a plaintext `agent_chat.deepseek_api_key` (left by an older release or added by hand), WuIDE moves it to the keychain at startup and removes it from the file after the keychain write succeeds. If that write fails, the plaintext value stays in the file and still works, and the log records the failure. The keychain is read once at startup, so the key is available again after a restart. `DEEPSEEK_API_KEY` remains a fallback when no keychain is available.
+
 ## Bundled agent runtimes
 
 WuIDE ships the runtimes its built-in agents need, so none of them require Node or a global npm install:

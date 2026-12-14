@@ -10,7 +10,7 @@ impl ChatView {
             return;
         }
         if kind == AgentKind::DeepSeek {
-            if !settings.has_deepseek_api_key() {
+            if !crate::has_deepseek_api_key(cx) {
                 self.first_run_setup_prompt = Some(kind);
                 cx.notify();
             }

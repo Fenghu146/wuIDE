@@ -118,6 +118,27 @@ impl AgentKind {
     }
 }
 
+/// The DeepSeek key to send with a run: the OS keychain, then a plaintext
+/// setting left by an older version, then the environment.
+pub fn deepseek_api_key(cx: &App) -> Option<String> {
+    settings::deepseek_key::DeepSeekApiKey::get(cx)
+        .or_else(|| {
+            AgentChatSettings::get_global(cx)
+                .deepseek_api_key
+                .clone()
+                .filter(|key| !key.trim().is_empty())
+        })
+        .or_else(|| {
+            std::env::var("DEEPSEEK_API_KEY")
+                .ok()
+                .filter(|key| !key.trim().is_empty())
+        })
+}
+
+pub fn has_deepseek_api_key(cx: &App) -> bool {
+    deepseek_api_key(cx).is_some()
+}
+
 /// `shell_env_loaded` resolves once the login shell's PATH is applied, so agent CLIs can be found.
 pub fn init(shell_env_loaded: Option<futures::channel::oneshot::Receiver<()>>, cx: &mut App) {
     if let Some(loaded) = shell_env_loaded {
