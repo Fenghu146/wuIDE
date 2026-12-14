@@ -507,7 +507,8 @@ impl Recognizer {
         let library_path = model_directory.join(runtime.library.name);
         ort::init_from(&library_path)
             .with_context(|| t!("Could not load {path}", path = library_path.display()))?
-            .commit();
+            .build()
+            .with_context(|| t!("Could not load {path}", path = library_path.display()))?;
         ParakeetTDT::from_pretrained(model_directory, None)
             .map(Self)
             .map_err(|error| {
