@@ -115,7 +115,7 @@ jobs:
       # dependency. Measured on a local worktree, whole crate including the
       # compile step: time_format 83s, scheduler 20s, paths 82s, i18n 19s,
       # node_runtime 15s, collections 12s, release_channel 40s,
-      # code_runner 98s, cli 35s, theme_importer 17s.
+      # cli 35s, theme_importer 17s.
       - name: Time format unit tests
         run: cargo test -p time_format --lib
 
@@ -136,9 +136,6 @@ jobs:
 
       - name: Release channel unit tests
         run: cargo test -p release_channel --lib
-
-      - name: Code runner unit tests
-        run: cargo test -p code_runner --lib
 
       # The CLI tests live in the binary target, so --lib finds no test at
       # all. They also change the working directory of the process, which

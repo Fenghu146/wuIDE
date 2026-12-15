@@ -25,6 +25,7 @@ gate.
 | `auto_update` | Reaches the network to check for releases. |
 | `editor` | Opens GPUI windows. The repository's `AGENTS.md` also warns that this crate crashes a desktop machine with an NVIDIA driver, so it stays out of every local run. |
 | `languages` | Depends on `project`, `lsp` and `terminal`, so it inherits the same needs. |
+| `code_runner` | Its 53 tests assert Windows command lines and drive paths such as `C:\work`, and the assertions carry no `cfg` guard, so 5 of them fail on Linux. The crate belongs on a Windows runner. |
 
 ## Measured cost of what did move into the gate
 
@@ -42,7 +43,6 @@ estimate, not a promise about the Linux runner.
 | `node_runtime` | 15s | 20 passed |
 | `collections` | 12s | 19 passed |
 | `release_channel` | 40s | 1 passed |
-| `code_runner` | 98s | 53 passed |
 | `cli` | 35s | 2 passed |
 | `theme_importer` | 17s | 2 passed |
 | `util` | 12s | 114 passed |
@@ -56,8 +56,13 @@ estimate, not a promise about the Linux runner.
 | `settings_content` | 34s | 32 passed, 1 ignored |
 | `git_hosting_providers` | 102s | 119 passed |
 
-The whole gate takes about 684 seconds on that machine, including the cold
+The whole gate takes about 586 seconds on that machine, including the cold
 compile of every dependency.
+
+The first run of this gate on the Linux runner failed on `code_runner`, which
+was the reason it left the gate. Its tests assert Windows command lines and
+Windows paths without a `cfg` guard, so they pass on a Windows machine and
+fail on Linux. Measuring on one platform was not enough to catch that.
 
 The first crate of a group pays for the shared dependencies, so a crate that
 looks slow in isolation is often cheap once the cache is warm. The Linux
