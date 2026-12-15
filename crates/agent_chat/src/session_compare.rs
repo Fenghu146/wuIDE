@@ -170,10 +170,20 @@ impl AgentSession {
                 permission: permission_rx,
             };
             let harness = column.harness.clone();
-            let work = spawn_agent_work(cx, async move { harness.run(request, controls).await });
+            let worktree = self.metadata.cwd.clone();
+            let lease_root = worktree.clone();
+            let work = spawn_agent_work(cx, async move {
+                // A column edits the same worktree as every other run, so it
+                // takes the worktree lease before it starts.
+                let lease = crate::checkpoint::RunLease::acquire(&lease_root).await;
+                harness
+                    .run(request, controls)
+                    .await
+                    .map(|stream| (lease, stream))
+            });
             let events = cx.spawn(async move |this, cx| {
-                let mut stream = match work.await {
-                    Ok(Ok(stream)) => stream,
+                let (lease, mut stream) = match work.await {
+                    Ok(Ok(run)) => run,
                     Ok(Err(error)) => {
                         this.update(cx, |this, cx| {
                             this.fail_column(&id, error.to_string(), cx)
@@ -189,10 +199,84 @@ impl AgentSession {
                         return;
                     }
                 };
+                let stored = this
+                    .update(cx, |this, _| {
+                        if let Some(column) = this.columns.iter_mut().find(|column| column.id == id)
+                            && let Some(run) = &mut column.run
+                        {
+                            run.lease = Some(lease);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !stored {
+                    return;
+                }
                 while let Some(event) = stream.next().await {
                     let update = match event {
                         Ok(event) => {
-                            this.update(cx, |this, cx| this.apply_column_event(&id, event, cx))
+                            // A column that stays open after its turn can work
+                            // again on a later event, so it takes the lease
+                            // again before that event lands.
+                            let needs_lease = this
+                                .update(cx, |this, _| {
+                                    this.columns
+                                        .iter()
+                                        .find(|column| column.id == id)
+                                        .and_then(|column| column.run.as_ref())
+                                        .is_some_and(|run| run.lease.is_none())
+                                })
+                                .unwrap_or(false);
+                            if needs_lease {
+                                let lease =
+                                    crate::checkpoint::RunLease::acquire(&worktree).await;
+                                let kept = this
+                                    .update(cx, |this, _| {
+                                        if let Some(column) =
+                                            this.columns.iter_mut().find(|column| column.id == id)
+                                            && let Some(run) = &mut column.run
+                                        {
+                                            run.lease = Some(lease);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    })
+                                    .unwrap_or(false);
+                                if !kept {
+                                    return;
+                                }
+                            }
+                            let applied = this.update(cx, |this, cx| {
+                                this.apply_column_event(&id, event, cx);
+                                this.columns
+                                    .iter()
+                                    .find(|column| column.id == id)
+                                    .is_some_and(|column| column.working)
+                            });
+                            match applied {
+                                Ok(working) => {
+                                    // A turn that ended lets go of the lease; the
+                                    // column can stay open and idle.
+                                    if !working {
+                                        this.update(cx, |this, _| {
+                                            if let Some(column) = this
+                                                .columns
+                                                .iter_mut()
+                                                .find(|column| column.id == id)
+                                                && let Some(run) = &mut column.run
+                                            {
+                                                run.lease = None;
+                                            }
+                                        })
+                                        .log_err();
+                                    }
+                                    Ok(())
+                                }
+                                Err(error) => Err(error),
+                            }
                         }
                         Err(error) => this.update(cx, |this, cx| {
                             this.column_notice(&id, error.to_string(), cx)
@@ -209,6 +293,7 @@ impl AgentSession {
                 steering: steering_tx,
                 interrupt,
                 permission: permission_tx,
+                lease: None,
                 _events: events,
             });
             self.columns.push(column);

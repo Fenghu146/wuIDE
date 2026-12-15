@@ -468,8 +468,14 @@ impl ChatView {
             Vec::new()
         };
         // A restore while the agent is running would fight the agent's own
-        // edits, so the button only appears once the run has ended.
-        let can_restore = !session.is_working() && !session.is_restoring();
+        // edits, so the button only appears once the run has ended. A restore
+        // held in another chat of this worktree hides it too, and so does a
+        // turn that runs there; the view looked that worktree up when it was
+        // made, so this is one flag read.
+        let can_restore = !session.is_working()
+            && !session.is_restoring()
+            && !self.restore_state.in_progress()
+            && !self.restore_state.running();
         let markers = timeline_markers(self.entries(cx), &snapshots, &usages, &checkpoints);
         if markers.len() < 2 {
             return None;
@@ -671,7 +677,12 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.session.read(cx).is_working() || self.session.read(cx).is_restoring() {
+        let cwd = self.session.read(cx).metadata().cwd.clone();
+        if self.session.read(cx).is_working()
+            || self.session.read(cx).is_restoring()
+            || crate::checkpoint::restore_in_progress(&cwd)
+            || crate::checkpoint::run_in_progress(&cwd)
+        {
             // The agent is still editing or another restore is running.
             return;
         }
@@ -696,8 +707,12 @@ impl ChatView {
             }
             let restore = this
                 .update(cx, |this, cx| {
-                    if this.session.read(cx).is_working() {
-                        // The agent started a turn while the dialog was open.
+                    if this.session.read(cx).is_working()
+                        || crate::checkpoint::restore_in_progress(&cwd)
+                        || crate::checkpoint::run_in_progress(&cwd)
+                    {
+                        // The agent started a turn, or a chat in this worktree
+                        // started a restore, while the dialog was open.
                         return None;
                     }
                     Some(this.session.update(cx, |session, cx| {
@@ -817,6 +832,7 @@ mod tests {
             turn: 0,
             commit: "abc".into(),
             root: "/repo".into(),
+            checkout: None,
             at: 5,
         }];
         let markers = timeline_markers(&entries, &[], &[], &checkpoints);
