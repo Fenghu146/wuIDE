@@ -303,12 +303,17 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [bundle_mac, bundle_linux, bundle_windows, remote_server]
+    needs: [bundle_mac, bundle_linux, bundle_windows, remote_server, release_remote_server]
     # Every job that uploads an asset gates the release. Publishing while one of
     # them failed ships a release that silently misses that asset, which is worse
     # than no release at all, so keep this list in sync with the upload steps
     # above. `always()` makes the job evaluate this instead of being skipped
     # because a dependency failed, so the run still reports the failure.
+    #
+    # The remote server release is published first, because a client of this
+    # version downloads the remote server from the release of its own. The
+    # first step below turns a missing remote server release into a failed
+    # run instead of an IDE release whose remote server does not exist.
     if: always() && needs.bundle_mac.result == 'success' && needs.bundle_linux.result == 'success' && needs.bundle_windows.result == 'success' && needs.remote_server.result == 'success'
     runs-on: ubuntu-24.04
     # Only the publishing job needs to write; the build jobs above it run
@@ -325,6 +330,16 @@ jobs:
       # against the budgets in script/size-budget.json.
       WU_SIZE_BUDGET_MODE: advisory
     steps:
+      # The two releases belong together: the remote server of a version lives
+      # in the release of its own, and a client of that version downloads it
+      # from there. Publishing only one of the two leaves the other without a
+      # partner, so the remote server release is published first and this job
+      # fails when it is missing.
+      - name: Fail when the remote server release was not published
+        if: needs.release_remote_server.result != 'success'
+        run: |
+          echo "The remote server release was not published, so the IDE release is not published either."
+          exit 1
       - uses: actions/checkout@v4
       - name: Fetch tags for the changelog link
         run: git fetch --quiet --tags --force --depth=1 origin
@@ -369,7 +384,9 @@ jobs:
   # The remote server ships in a release of its own. A WuIDE client that
   # connects to a machine over SSH or WSL downloads the server binary from the
   # release that belongs to the IDE version it runs, so the IDE release does
-  # not have to carry the server binaries.
+  # not have to carry the server binaries. This job runs before the release
+  # job, so the remote server of a version exists before the IDE of that
+  # version is published.
   release_remote_server:
     needs: [check_version, remote_server]
     if: always() && needs.check_version.result == 'success' && needs.remote_server.result == 'success'
@@ -413,7 +430,9 @@ jobs:
           body_path: remote-server-body.md
           # The IDE release stays the latest release of the repository: the
           # clients that look for the IDE assets ask the API for the latest
-          # release.
+          # release. The IDE release is published after this one, so it is the
+          # latest release by date as well; this keeps it that way whatever
+          # order the two jobs finish in.
           make_latest: false
           fail_on_unmatched_files: true
           files: artifacts-remote-server/**

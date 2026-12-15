@@ -23,11 +23,37 @@
 - `release_asset` 在 `fetch_release` 拿到的那个 release 的 assets 里按名字找；
 - `crates/remote/src/transport/ssh.rs` 的 `ensure_server_binary` 走 `get_download_url`（远端机器直接下载 URL）或 `download_server_binary_locally`（本地下载再上传），两条路最终都落到上面这个查找。
 
-所以本轮在 `get_release_asset` 里加了一次回退：查 remote server 资产时先查 `remote-server-v<version>` 这个 release，查不到（或该 release 里没有这个资产）再回落到原来的 IDE release。回落覆盖的是 1.6.0 之前发布的版本——那些版本的 remote server 资产本来就躺在主 release 里。`tag_version` 也一并认识 `remote-server-v` 前缀，版本号仍然解析成 `1.6.0` 而不是 `remote-server-v1.6.0`。
+所以本轮在 `get_release_asset` 里加了一条查找链：
 
-### 发布门禁没有放松
+1. **remote server 的独立 release**：tag 是 `remote-server-v<version>`。
+2. **IDE release**：1.6.0 之前发布的版本，remote server 资产本来就躺在主 release 里。
 
-主 release 的 `needs` 仍然包含 `remote_server`，且仍然要求 `needs.remote_server.result == 'success'`。也就是说 remote server 构建失败时，IDE release 一样不发。拆的是「产物放哪儿」，不是「什么时候允许发版」。
+`tag_version` 也一并认识 `remote-server-v` 前缀，版本号仍然解析成 `1.6.0` 而不是 `remote-server-v1.6.0`。
+
+### 客户端不知道自己的版本时（version = None）
+
+客户端并不总是知道版本号：`crates/remote/src/transport/wsl.rs` 的 `ensure_server_binary` 在 Dev channel 下传的就是 `version: None`（Stable 传 `Some(AppVersion::global(cx))`）。如果只按已知版本去查独立 release，这条路径就会退回 `/releases/latest` 去找 `wu-remote-server-*.gz`——而拆分之后主 release 已经不带这个资产，必然失败。
+
+所以查找链的第一步是：**先读客户端本来就会读的那个 IDE release（`/releases/latest`），用它的 tag 拼出 `remote-server-<tag>`**（例如 IDE release 是 `v1.6.0`，就查 `remote-server-v1.6.0`）。这样「知道版本」和「不知道版本」两条路径落到同一对 release 上。
+
+两条路径都找不到时，错误信息会列出查过的 release（`no release carries the asset wu-remote-server-linux-x86_64.gz; searched: remote-server-v1.6.0, v1.6.0`），不再是笼统的「has no asset named」。
+
+### 两个 release 是串联发布的
+
+主 release 的 `needs` 仍然包含 `remote_server`，且仍然要求 `needs.remote_server.result == 'success'`：remote server 构建失败时，IDE release 一样不发。
+
+拆分之后又多了一层：`release` job 现在也 `needs` 了 `release_remote_server`，也就是 **remote server release 先发，IDE release 后发**。如果 remote server release 没发出来，`release` job 的第一个步骤会直接失败，IDE release 也就不会被发出去。
+
+理由：拆分之后，两个 release 是配套的。客户端下载 remote server 用的是「和 IDE 同版本的那个 release」，如果 IDE release 发出来了、remote server release 没发出来，客户端就彻底没有可下载的对象（回落到同版本 IDE release 也没用——那份已经不含 `.gz`）。串联之后，只有 remote server release 存在而 IDE release 不存在这种「孤儿」状态会出现（remote server 构建好、IDE 发布失败），而此时还没有客户端会去下载那个版本，问题面小得多。
+
+### `/releases/latest` 为什么仍然指向 IDE release
+
+客户端的 IDE 自动更新走 `/releases/latest`（`fetch_release(None)`）。这里有两重保证，不是一重：
+
+1. **发布顺序**：remote server release 先发，IDE release 后发，GitHub 的 latest 是最近发布的非预发布 release，所以 latest 是 IDE release。
+2. **显式设置**：remote server release 用 `make_latest: false` 发布，即使顺序被改、或者以后有人再发别的 release，这个 release 也不会被当成 latest。
+
+残余风险是 GitHub 语义本身：「latest」永远是「最近发布的非预发布 release」。以后如果有人手工发一个不设 `make_latest: false` 的 release，latest 就会漂移——这与本次拆分无关，但值得在发版 checklist 里记住。
 
 ## 2. 体积预算门禁
 
