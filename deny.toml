@@ -1,0 +1,58 @@
+# cargo-deny configuration for the WuIDE workspace.
+# Run it through the repository entry point:
+#
+#     script/dependency-audit
+#
+# The script skips itself when cargo-deny is not installed, so this file is
+# safe to keep in the tree even on machines without the tool.
+
+[graph]
+# The workspace is large; checking every feature combination is slow and does
+# not add much for an advisory audit.
+all-features = false
+no-default-features = false
+
+[advisories]
+# Nothing is ignored on purpose: an ignored advisory is a silent hole.
+# The workspace currently pulls in crates with published advisories, which is
+# why script/dependency-audit reports instead of failing by default. The list
+# below is what has to be triaged before the audit can become a gate.
+ignore = []
+
+[licenses]
+# The licences that actually occur in the dependency tree, plus the two
+# non-SPDX identifiers that crates use (bzip2 and CDLA-Permissive). The fork
+# itself is GPL-3.0-or-later; see LICENSE and NOTICE.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "CC0-1.0",
+    "0BSD",
+    "BSL-1.0",
+    "bzip2-1.0.6",
+    "CDLA-Permissive-2.0",
+]
+# Workspace members are covered by the repository LICENSE files.
+private = { ignore = true }
+
+[bans]
+# The workspace vendors several crates at different versions on purpose
+# (for example the fuzzy implementations); multiple-versions is reported but
+# not denied until the duplicates are cleaned up.
+multiple-versions = "warn"
+wildcards = "warn"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+# The workspace depends on pinned git revisions of Zed and Alacritty crates,
+# so unknown git sources are reported instead of denied.
+unknown-git = "warn"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
