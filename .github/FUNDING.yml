@@ -1,0 +1,28 @@
+# Funding channels for WuIDE.
+#
+# No funding channel is configured yet: this repository is a personal fork of
+# dstrml/wu and no sponsor or donation route has been decided yet.
+# GitHub ignores empty entries, so this file has no effect until a channel is
+# filled in.
+#
+# To enable one, fill in the corresponding key, for example:
+#
+# github: Fenghu146
+# open_collective: wuide
+# custom: ["https://example.org/donate"]
+#
+# Keep the un-set keys out of the file rather than leaving them empty, and
+# make sure the linked account actually belongs to the maintainer.
+#
+# yaml-language-server: $schema=https://json.schemastore.org/github-funding.yml
+
+github: []
+open_collective: ''
+ko_fi: ''
+tidelift: ''
+community_bridge: ''
+liberapay: ''
+issuehunt: ''
+otechie: ''
+lfx_crowdfunding: ''
+custom: []

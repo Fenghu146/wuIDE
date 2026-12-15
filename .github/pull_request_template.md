@@ -7,6 +7,14 @@
 
 - Describe the solution used to achieve the objective above.
 
+## Change Type
+
+- [ ] Feature - new user-facing behavior
+- [ ] Fix - bug fix or regression repair
+- [ ] Refactor - behavior-neutral restructuring
+- [ ] Chore - build, CI, tooling or dependency updates
+- [ ] Docs - documentation only
+
 ## Testing
 
 - Did you test these changes? If so, how?
@@ -22,6 +30,8 @@
 - [ ] User-facing changes have an entry under Unreleased in [.github/release/CHANGELOG.md](../blob/main/.github/release/CHANGELOG.md)
 - [ ] Tests cover the new/changed behavior
 - [ ] Performance impact has been considered and is acceptable
+- [ ] CI is wired in: the change is covered by an existing or new `pr-checks` job, and the relevant checks are green
+- [ ] The commands I ran locally and their results are listed in the Testing section above
 
 ## Showcase
 
