@@ -136,9 +136,9 @@ pub async fn capture(
 /// Puts every file back the way it was when `checkpoint` was taken.
 pub async fn restore(store: &Path, checkpoint: &TurnCheckpoint) -> Result<RestoreReport> {
     let root = &checkpoint.root;
-    // One lease per worktree, shared by every chat: a second restore of the
-    // same files waits for this one to reach its terminal outcome, and a turn
-    // that is about to start waits here too.
+    // One lease per worktree, shared by every chat: a second restore and every
+    // running turn wait for this one to reach its terminal outcome, and this
+    // restore waits until no other restore and no turn writes the worktree.
     let _lease = RestoreLease::acquire(root).await;
     if !shadow_git_dir(store, root).is_dir() {
         bail!("no checkpoint store for {}", root.to_string_lossy());

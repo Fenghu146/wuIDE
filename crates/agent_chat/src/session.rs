@@ -1081,6 +1081,9 @@ struct ActiveRun {
     steering: tokio::sync::mpsc::Sender<SteerMessage>,
     interrupt: CancellationToken,
     permission: tokio::sync::watch::Sender<PermissionMode>,
+    /// Held while the turn runs; dropped when the turn ends, because a run
+    /// can stay open and idle after its last turn.
+    lease: Option<crate::checkpoint::RunLease>,
     _events: Task<()>,
 }
 
@@ -1996,13 +1999,24 @@ impl AgentSession {
         cx: &mut Context<Self>,
     ) {
         self.starting_run = false;
-        let sent = self
-            .run
-            .as_ref()
-            .is_some_and(|run| run.steering.try_send(steer).is_ok());
+        let mut lease = Some(lease);
+        let sent = if let Some(run) = &mut self.run {
+            // The open run takes the lease before the turn reaches it, so it
+            // cannot edit while a restore writes the worktree.
+            if let Some(lease) = lease.take() {
+                run.lease = Some(lease);
+            }
+            if run.steering.try_send(steer).is_ok() {
+                true
+            } else {
+                // The run closed: take the lease back for the new run.
+                lease = run.lease.take();
+                false
+            }
+        } else {
+            false
+        };
         if sent {
-            // The run that takes this turn already holds the worktree lease.
-            drop(lease);
             self.turn_prompts = 1;
             self.turn_prompt_id = None;
             cx.notify();
@@ -2011,6 +2025,9 @@ impl AgentSession {
         // The run closed while the checkpoint was taken, so this message starts
         // a run of its own with the checkpoint just recorded.
         self.run = None;
+        let Some(lease) = lease else {
+            return;
+        };
         self.begin_run(prompt, lease, cx);
     }
 
@@ -2103,14 +2120,12 @@ impl AgentSession {
         let run = spawn_agent_work(cx, async move {
             let mut request = request;
             request.mcp_servers = resolve_extension_mcp_servers(mcp_candidates).await;
-            harness
-                .run(request, controls)
-                .await
-                .map(|stream| (lease, stream))
+            harness.run(request, controls).await
         });
+        let worktree = self.metadata.cwd.clone();
         let events = cx.spawn(async move |this, cx| {
-            let (lease, stream) = match run.await {
-                Ok(Ok(run)) => run,
+            let stream = match run.await {
+                Ok(Ok(stream)) => stream,
                 Ok(Err(error)) => {
                     this.update(cx, |this, cx| this.fail_run(error.to_string(), cx))
                         .log_err();
@@ -2122,9 +2137,6 @@ impl AgentSession {
                     return;
                 }
             };
-            // The run can edit files until its stream ends, so it keeps the
-            // worktree lease for that long.
-            let _lease = lease;
             let events = stream
                 .map(RunInput::Event)
                 .chain(futures::stream::iter([RunInput::Ended]));
@@ -2136,7 +2148,52 @@ impl AgentSession {
             while let Some(input) = inputs.next().await {
                 let update = match input {
                     RunInput::Event(Ok(event)) => {
-                        this.update(cx, |this, cx| this.apply_event(event, cx))
+                        // A run that stays open after its turn can work again
+                        // on a later event, so it takes the worktree lease
+                        // again before that event lands.
+                        let needs_lease = this
+                            .update(cx, |this, _| {
+                                this.run
+                                    .as_ref()
+                                    .is_some_and(|run| run.lease.is_none())
+                            })
+                            .unwrap_or(false);
+                        if needs_lease {
+                            let lease = crate::checkpoint::RunLease::acquire(&worktree).await;
+                            let kept = this
+                                .update(cx, |this, _| {
+                                    if let Some(run) = &mut this.run {
+                                        run.lease = Some(lease);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                })
+                                .unwrap_or(false);
+                            if !kept {
+                                return;
+                            }
+                        }
+                        let applied = this.update(cx, |this, cx| {
+                            this.apply_event(event, cx);
+                            this.is_working()
+                        });
+                        match applied {
+                            Ok(working) => {
+                                // A turn that ended lets go of the lease; the
+                                // run can stay open and idle.
+                                if !working {
+                                    this.update(cx, |this, _| {
+                                        if let Some(run) = &mut this.run {
+                                            run.lease = None;
+                                        }
+                                    })
+                                    .log_err();
+                                }
+                                Ok(())
+                            }
+                            Err(error) => Err(error),
+                        }
                     }
                     RunInput::Event(Err(error)) => {
                         this.update(cx, |this, cx| this.push_notice(error.to_string(), true, cx))
@@ -2170,6 +2227,7 @@ impl AgentSession {
             steering: steering_tx,
             interrupt,
             permission: permission_tx,
+            lease: Some(lease),
             _events: events,
         });
         cx.notify();
