@@ -170,10 +170,19 @@ impl AgentSession {
                 permission: permission_rx,
             };
             let harness = column.harness.clone();
-            let work = spawn_agent_work(cx, async move { harness.run(request, controls).await });
+            let worktree = self.metadata.cwd.clone();
+            let work = spawn_agent_work(cx, async move {
+                // A column edits the same worktree as every other run, so it
+                // holds the worktree lease while it runs.
+                let lease = crate::checkpoint::RunLease::acquire(&worktree).await;
+                harness
+                    .run(request, controls)
+                    .await
+                    .map(|stream| (lease, stream))
+            });
             let events = cx.spawn(async move |this, cx| {
-                let mut stream = match work.await {
-                    Ok(Ok(stream)) => stream,
+                let (lease, mut stream) = match work.await {
+                    Ok(Ok(run)) => run,
                     Ok(Err(error)) => {
                         this.update(cx, |this, cx| {
                             this.fail_column(&id, error.to_string(), cx)
@@ -189,6 +198,8 @@ impl AgentSession {
                         return;
                     }
                 };
+                // The column can edit files until its stream ends.
+                let _lease = lease;
                 while let Some(event) = stream.next().await {
                     let update = match event {
                         Ok(event) => {

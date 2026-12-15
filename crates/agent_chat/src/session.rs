@@ -1955,18 +1955,20 @@ impl AgentSession {
         let worktree = self.metadata.cwd.clone();
         let session_id = self.metadata.id.clone();
         let store = self.checkpoint_store.clone();
-        let restore_root = worktree.clone();
         let capture = cx.background_spawn(async move {
-            crate::checkpoint::capture(&store, &worktree, &session_id, turn).await
+            // A restore in any chat of this worktree writes the same files, so
+            // the turn holds the worktree lease from before its checkpoint is
+            // taken until its run ends.
+            let lease = crate::checkpoint::RunLease::acquire(&worktree).await;
+            let checkpoint =
+                crate::checkpoint::capture(&store, &worktree, &session_id, turn).await;
+            (lease, checkpoint)
         });
         self.start_generation += 1;
         let generation = self.start_generation;
         self.starting_run = true;
         cx.spawn(async move |this, cx| {
-            let checkpoint = capture.await;
-            // A restore in any chat of this worktree writes the same files, so
-            // this turn waits for it to reach its terminal outcome.
-            crate::checkpoint::wait_until_no_restore(&restore_root).await;
+            let (lease, checkpoint) = capture.await;
             this.update(cx, |this, cx| {
                 if this.deleted || this.start_generation != generation {
                     // Stopped, replaced by a newer turn, or closed while the
@@ -1975,8 +1977,8 @@ impl AgentSession {
                 }
                 this.record_turn_checkpoint(turn, checkpoint, cx);
                 match steer {
-                    Some(steer) => this.steer_new_turn(prompt, steer, cx),
-                    None => this.begin_run(prompt, cx),
+                    Some(steer) => this.steer_new_turn(prompt, steer, lease, cx),
+                    None => this.begin_run(prompt, lease, cx),
                 }
             })
             .ok();
@@ -1986,13 +1988,21 @@ impl AgentSession {
 
     /// Sends the first message of a turn to a run that stayed open after its
     /// last turn. Only called after the turn's checkpoint is saved.
-    fn steer_new_turn(&mut self, prompt: Prompt, steer: SteerMessage, cx: &mut Context<Self>) {
+    fn steer_new_turn(
+        &mut self,
+        prompt: Prompt,
+        steer: SteerMessage,
+        lease: crate::checkpoint::RunLease,
+        cx: &mut Context<Self>,
+    ) {
         self.starting_run = false;
         let sent = self
             .run
             .as_ref()
             .is_some_and(|run| run.steering.try_send(steer).is_ok());
         if sent {
+            // The run that takes this turn already holds the worktree lease.
+            drop(lease);
             self.turn_prompts = 1;
             self.turn_prompt_id = None;
             cx.notify();
@@ -2001,12 +2011,17 @@ impl AgentSession {
         // The run closed while the checkpoint was taken, so this message starts
         // a run of its own with the checkpoint just recorded.
         self.run = None;
-        self.begin_run(prompt, cx);
+        self.begin_run(prompt, lease, cx);
     }
 
     /// Starts the agent. Only [`AgentSession::start_run`] calls this, after the
     /// turn's checkpoint is saved.
-    fn begin_run(&mut self, prompt: Prompt, cx: &mut Context<Self>) {
+    fn begin_run(
+        &mut self,
+        prompt: Prompt,
+        lease: crate::checkpoint::RunLease,
+        cx: &mut Context<Self>,
+    ) {
         self.starting_run = false;
         self.snapshot_session_boundary(session_snapshots::SnapshotKind::BeforeSession, cx);
         self.restart_on_next_send = false;
@@ -2088,11 +2103,14 @@ impl AgentSession {
         let run = spawn_agent_work(cx, async move {
             let mut request = request;
             request.mcp_servers = resolve_extension_mcp_servers(mcp_candidates).await;
-            harness.run(request, controls).await
+            harness
+                .run(request, controls)
+                .await
+                .map(|stream| (lease, stream))
         });
         let events = cx.spawn(async move |this, cx| {
-            let stream = match run.await {
-                Ok(Ok(stream)) => stream,
+            let (lease, stream) = match run.await {
+                Ok(Ok(run)) => run,
                 Ok(Err(error)) => {
                     this.update(cx, |this, cx| this.fail_run(error.to_string(), cx))
                         .log_err();
@@ -2104,6 +2122,9 @@ impl AgentSession {
                     return;
                 }
             };
+            // The run can edit files until its stream ends, so it keeps the
+            // worktree lease for that long.
+            let _lease = lease;
             let events = stream
                 .map(RunInput::Event)
                 .chain(futures::stream::iter([RunInput::Ended]));

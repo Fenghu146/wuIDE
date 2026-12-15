@@ -14,7 +14,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::UNIX_EPOCH,
 };
@@ -347,11 +347,12 @@ fn repo_lock(git_dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
-/// The gate of one worktree: the lease a restore holds, and a flag every chat
-/// can read while it is held.
+/// The gate of one worktree: the lease a restore holds alone, the lease every
+/// running turn holds, and flags every chat can read while they are held.
 struct WorktreeGate {
-    lease: Arc<tokio::sync::Mutex<()>>,
+    lease: Arc<tokio::sync::RwLock<()>>,
     restoring: Arc<AtomicBool>,
+    running: Arc<AtomicUsize>,
 }
 
 fn worktree_gate(root: &Path) -> Arc<WorktreeGate> {
@@ -364,8 +365,9 @@ fn worktree_gate(root: &Path) -> Arc<WorktreeGate> {
         .entry(gate_key(root))
         .or_insert_with(|| {
             Arc::new(WorktreeGate {
-                lease: Arc::new(tokio::sync::Mutex::new(())),
+                lease: Arc::new(tokio::sync::RwLock::new(())),
                 restoring: Arc::new(AtomicBool::new(false)),
+                running: Arc::new(AtomicUsize::new(0)),
             })
         })
         .clone()
@@ -379,17 +381,18 @@ fn gate_key(root: &Path) -> PathBuf {
 /// A worktree's restore lease.
 ///
 /// Only one restore writes a worktree at a time, whichever chat asks for it,
-/// and the lease is held until that restore reaches its terminal outcome.
+/// and the lease is held until that restore reaches its terminal outcome. A
+/// restore also waits for every running turn of the worktree to end.
 pub struct RestoreLease {
-    _lease: tokio::sync::OwnedMutexGuard<()>,
+    _lease: tokio::sync::OwnedRwLockWriteGuard<()>,
     restoring: Arc<AtomicBool>,
 }
 
 impl RestoreLease {
-    /// Takes the lease, waiting while another restore holds it.
+    /// Takes the lease, waiting while another restore or a turn holds it.
     pub async fn acquire(root: &Path) -> RestoreLease {
         let gate = worktree_gate(root);
-        let lease = gate.lease.clone().lock_owned().await;
+        let lease = gate.lease.clone().write_owned().await;
         gate.restoring.store(true, Ordering::SeqCst);
         RestoreLease {
             _lease: lease,
@@ -404,6 +407,34 @@ impl Drop for RestoreLease {
     }
 }
 
+/// A worktree lease held by one agent run while it can edit files.
+///
+/// Every running turn of a worktree holds it, so a restore waits for all of
+/// them to end. Two turns of the same worktree can run at the same time.
+pub struct RunLease {
+    _lease: tokio::sync::OwnedRwLockReadGuard<()>,
+    running: Arc<AtomicUsize>,
+}
+
+impl RunLease {
+    /// Takes the lease, waiting while a restore writes the worktree.
+    pub async fn acquire(root: &Path) -> RunLease {
+        let gate = worktree_gate(root);
+        let lease = gate.lease.clone().read_owned().await;
+        gate.running.fetch_add(1, Ordering::SeqCst);
+        RunLease {
+            _lease: lease,
+            running: gate.running.clone(),
+        }
+    }
+}
+
+impl Drop for RunLease {
+    fn drop(&mut self) {
+        self.running.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Reads whether a restore writes one worktree, without looking the worktree
 /// up again.
 #[derive(Clone)]
@@ -413,6 +444,11 @@ impl RestoreState {
     /// True while a restore writes the worktree, from any chat in this app.
     pub fn in_progress(&self) -> bool {
         self.0.restoring.load(Ordering::SeqCst)
+    }
+
+    /// True while a turn of the worktree can edit files, from any chat.
+    pub fn running(&self) -> bool {
+        self.0.running.load(Ordering::SeqCst) > 0
     }
 }
 
@@ -426,9 +462,9 @@ pub fn restore_in_progress(root: &Path) -> bool {
     restore_state(root).in_progress()
 }
 
-/// Waits until no restore writes `root`, then returns without keeping a lease.
-pub async fn wait_until_no_restore(root: &Path) {
-    drop(RestoreLease::acquire(root).await);
+/// True while a turn of `root` can edit files, from any chat in this app.
+pub fn run_in_progress(root: &Path) -> bool {
+    restore_state(root).running()
 }
 
 /// Names the checkout that holds `root` now.
@@ -735,6 +771,21 @@ mod tests {
         std::fs::read_to_string(directory.join(name)).ok()
     }
 
+    /// Polls `future` for a while and says whether it finished.
+    fn finishes_within<F: std::future::Future>(
+        future: &mut std::pin::Pin<&mut F>,
+        wait: std::time::Duration,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + wait;
+        while std::time::Instant::now() < deadline {
+            if future.as_mut().now_or_never().is_some() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    }
+
     #[gpui::test]
     async fn restores_tracked_untracked_and_deleted_files(cx: &mut gpui::TestAppContext) {
         cx.executor().allow_parking();
@@ -963,10 +1014,10 @@ mod tests {
 
         let project = tempfile::tempdir().unwrap();
 
-        // A turn start uses the same wait, so it cannot begin while a restore
+        // A turn start takes the run lease, so it cannot begin while a restore
         // holds the worktree.
         let lease = RestoreLease::acquire(project.path()).await;
-        let mut waiting = Box::pin(wait_until_no_restore(project.path()));
+        let mut waiting = Box::pin(RunLease::acquire(project.path()));
         assert!(
             waiting.as_mut().now_or_never().is_none(),
             "a turn must not start while a restore holds the lease"
@@ -977,6 +1028,53 @@ mod tests {
             waiting.as_mut().now_or_never().is_some(),
             "the turn starts once the restore ends"
         );
+    }
+
+    #[gpui::test]
+    async fn a_restore_waits_for_a_running_turn(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+
+        let project = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        init_repo(project.path());
+        std::fs::write(project.path().join("a.txt"), "before").unwrap();
+        let checkpoint = capture(store.path(), project.path(), "session-a", 0)
+            .await
+            .expect("the checkpoint is taken");
+        std::fs::write(project.path().join("a.txt"), "after").unwrap();
+
+        // Two chats of this worktree run a turn each.
+        let first = RunLease::acquire(project.path()).await;
+        let second = RunLease::acquire(project.path()).await;
+        assert!(
+            run_in_progress(project.path()),
+            "every chat can see that a turn runs"
+        );
+        // A restore that is not held back finishes in well under these times.
+        let mut restore = Box::pin(restore(store.path(), &checkpoint));
+        assert!(
+            !finishes_within(&mut restore.as_mut(), std::time::Duration::from_millis(1500)),
+            "a restore must not finish while a turn runs"
+        );
+
+        drop(first);
+        assert!(
+            !finishes_within(&mut restore.as_mut(), std::time::Duration::from_millis(800)),
+            "a restore must wait for every running turn"
+        );
+        assert_eq!(
+            written(project.path(), "a.txt").as_deref(),
+            Some("after"),
+            "a restore must not write while a turn runs"
+        );
+
+        drop(second);
+        let report = restore
+            .await
+            .expect("the restore runs once every turn has ended");
+        assert!(!run_in_progress(project.path()));
+        assert_eq!(written(project.path(), "a.txt").as_deref(), Some("before"));
+        assert_eq!(report.restored, 1);
     }
 
     #[gpui::test]

@@ -3118,6 +3118,136 @@ async fn the_run_starts_only_after_the_checkpoint_is_saved(cx: &mut TestAppConte
     assert_eq!(checkpoint.turn, 0);
 }
 
+/// A harness whose run stays open until the test lets it end.
+struct ParkedHarness {
+    started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    release: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl agent_harness::Harness for ParkedHarness {
+    fn id(&self) -> agent_harness::HarnessId {
+        agent_harness::HarnessId::ClaudeCode
+    }
+
+    fn display_name(&self) -> &str {
+        "parked test"
+    }
+
+    fn supports_steering(&self) -> bool {
+        false
+    }
+
+    fn steering_mode(&self) -> agent_harness::SteeringMode {
+        agent_harness::SteeringMode::StepBoundary
+    }
+
+    fn reasoning_levels(&self) -> &[agent_harness::ReasoningLevel] {
+        &[]
+    }
+
+    async fn models(&self) -> Result<Vec<agent_harness::Model>, agent_harness::HarnessError> {
+        Ok(Vec::new())
+    }
+
+    async fn run(
+        &self,
+        _request: agent_harness::RunRequest,
+        _controls: agent_harness::RunControls,
+    ) -> Result<
+        futures::stream::BoxStream<
+            'static,
+            Result<agent_harness::AgentEvent, agent_harness::HarnessError>,
+        >,
+        agent_harness::HarnessError,
+    > {
+        self.started
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.release.notified().await;
+        Ok(Box::pin(futures::stream::empty()))
+    }
+}
+
+#[gpui::test]
+async fn a_running_turn_holds_the_worktree_lease(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store_home = tempfile::tempdir().expect("store home");
+    let store_directory = tempfile::tempdir().expect("checkpoint store");
+    git_in(directory.path(), &["init", "--quiet"]);
+    std::fs::write(directory.path().join("a.txt"), "before the turn").unwrap();
+
+    let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let store = new_store(store_home.path(), cx);
+    store.update(cx, |store, _| {
+        store.harnesses.insert(
+            AgentKind::Claude,
+            std::sync::Arc::new(ParkedHarness {
+                started: started.clone(),
+                release: release.clone(),
+            }),
+        );
+    });
+    let session = store.update(cx, |store, cx| {
+        store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+    });
+    session.update(cx, |session, _| {
+        session.set_checkpoint_store(store_directory.path().to_path_buf());
+    });
+
+    session.update(cx, |session, cx| {
+        session.send_message(Prompt::text("hello"), cx);
+    });
+    run_until(cx, |_| started.load(std::sync::atomic::Ordering::SeqCst));
+
+    assert!(
+        crate::checkpoint::run_in_progress(directory.path()),
+        "a running turn holds the worktree lease"
+    );
+    let checkpoint = session
+        .read_with(cx, |session, _| session.checkpoint_for_turn(0))
+        .expect("the first turn has a checkpoint");
+    // Another chat asks for a restore while this turn runs.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let store_path = store_directory.path().to_path_buf();
+    let worker = std::thread::spawn(move || {
+        let report = futures::executor::block_on(crate::checkpoint::restore(
+            &store_path,
+            &checkpoint,
+        ));
+        let _ = sender.send(report);
+    });
+    // A restore that is not held back finishes in well under this time.
+    assert!(
+        receiver
+            .recv_timeout(std::time::Duration::from_millis(2500))
+            .is_err(),
+        "a restore must not finish while the turn runs"
+    );
+
+    release.notify_one();
+    run_until(cx, |cx| {
+        session.read_with(cx, |session, _| !session.is_working() && session.run.is_none())
+    });
+    assert!(
+        !crate::checkpoint::run_in_progress(directory.path()),
+        "the lease is free once the turn ends"
+    );
+    let report = receiver
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the restore finishes once the turn has ended")
+        .expect("the restore runs");
+    worker.join().ok();
+    assert_eq!(report.restored, 1);
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("a.txt")).unwrap(),
+        "before the turn",
+        "the restore puts the file back once the turn has ended"
+    );
+}
+
 #[gpui::test]
 async fn a_message_sent_while_the_checkpoint_is_taken_waits(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().expect("temporary directory");
