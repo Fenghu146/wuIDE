@@ -264,6 +264,10 @@ pub struct ReleaseAsset {
 }
 
 const GITHUB_RELEASES_API_URL: &str = "https://api.github.com/repos/Fenghu146/wuIDE/releases";
+/// The remote server is published in a release of its own. Its tag starts with
+/// "remote-server-v" so publishing it does not start another run of the release
+/// workflow, which triggers on "v*" tags.
+const REMOTE_SERVER_TAG_PREFIX: &str = "remote-server-v";
 
 #[derive(Deserialize)]
 struct GitHubRelease {
@@ -888,8 +892,39 @@ impl AutoUpdater {
         arch: &str,
         cx: &mut AsyncApp,
     ) -> Result<ReleaseAsset> {
-        let release = Self::fetch_release(this, version, cx).await?;
         let http_client = this.read_with(cx, |this, _| this.client.http_client());
+
+        // The remote server is published in a release of its own. The releases
+        // before that carry the server binary in the IDE release, so the IDE
+        // release stays the fallback.
+        if asset == "wu-remote-server"
+            && let Some(version) = version.clone()
+        {
+            match Self::fetch_remote_server_release(this, &version, cx).await {
+                Ok(release) => {
+                    match Self::verified_release_asset(
+                        &release,
+                        asset,
+                        os,
+                        arch,
+                        http_client.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok(release_asset) => return Ok(release_asset),
+                        Err(error) => log::warn!(
+                            "The remote server release {} has no usable {asset} asset: {error:#}",
+                            release.tag_name,
+                        ),
+                    }
+                }
+                Err(error) => log::warn!(
+                    "There is no remote server release for version {version}: {error:#}"
+                ),
+            }
+        }
+
+        let release = Self::fetch_release(this, version, cx).await?;
         Self::verified_release_asset(&release, asset, os, arch, http_client.as_ref()).await
     }
 
@@ -898,9 +933,6 @@ impl AutoUpdater {
         version: Option<Version>,
         cx: &mut AsyncApp,
     ) -> Result<GitHubRelease> {
-        let client = this.read_with(cx, |this, _| this.client.clone());
-        let http_client = client.http_client();
-
         let url = match version {
             Some(mut version) => {
                 version.pre = semver::Prerelease::EMPTY;
@@ -909,6 +941,33 @@ impl AutoUpdater {
             }
             None => format!("{GITHUB_RELEASES_API_URL}/latest"),
         };
+
+        Self::fetch_release_at_url(this, url, cx).await
+    }
+
+    /// The remote server lives in the release whose tag is
+    /// `remote-server-v<version>`.
+    async fn fetch_remote_server_release(
+        this: &Entity<Self>,
+        version: &Version,
+        cx: &mut AsyncApp,
+    ) -> Result<GitHubRelease> {
+        let mut version = version.clone();
+        version.pre = semver::Prerelease::EMPTY;
+        version.build = semver::BuildMetadata::EMPTY;
+        let url = format!(
+            "{GITHUB_RELEASES_API_URL}/tags/{REMOTE_SERVER_TAG_PREFIX}{version}"
+        );
+        Self::fetch_release_at_url(this, url, cx).await
+    }
+
+    async fn fetch_release_at_url(
+        this: &Entity<Self>,
+        url: String,
+        cx: &mut AsyncApp,
+    ) -> Result<GitHubRelease> {
+        let client = this.read_with(cx, |this, _| this.client.clone());
+        let http_client = client.http_client();
 
         let request = http_client::http::Request::builder()
             .uri(url.as_str())
@@ -1009,7 +1068,10 @@ impl AutoUpdater {
     }
 
     fn tag_version(tag_name: &str) -> &str {
-        tag_name.strip_prefix('v').unwrap_or(tag_name)
+        tag_name
+            .strip_prefix(REMOTE_SERVER_TAG_PREFIX)
+            .or_else(|| tag_name.strip_prefix('v'))
+            .unwrap_or(tag_name)
     }
 
     async fn update(

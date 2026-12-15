@@ -1,0 +1,74 @@
+{
+  "baseline": {
+    "release": "v1.5.2",
+    "published_at": "2026-12-11",
+    "source": "Byte sizes of the assets attached to the GitHub release v1.5.2.",
+    "note": "These are the sizes the release produced before the remote server moved into a release of its own. Treat them as the reference the budgets are derived from, and update them when a release is measured again."
+  },
+  "mode": "advisory",
+  "notes": [
+    "Each budget is the baseline plus about 5%, rounded up to a whole megabyte, so a release that grows an asset a little does not fail the build.",
+    "The mode is advisory: the checker reports the sizes and keeps the build green. Set WU_SIZE_BUDGET_MODE=required (or change \"mode\" here) once two releases have been measured against these numbers.",
+    "The remote server assets live in their own release, so the two scopes are checked by two different steps of the release workflow."
+  ],
+  "scopes": {
+    "main": {
+      "description": "The IDE assets of the main release.",
+      "assets": {
+        "IDE-aarch64.dmg": {
+          "baseline_bytes": 247832677,
+          "budget_bytes": 261000000
+        },
+        "IDE-x86_64.dmg": {
+          "baseline_bytes": 253293359,
+          "budget_bytes": 266000000
+        },
+        "ide-linux-aarch64.tar.gz": {
+          "baseline_bytes": 142443193,
+          "budget_bytes": 150000000
+        },
+        "ide-linux-x86_64.tar.gz": {
+          "baseline_bytes": 142807795,
+          "budget_bytes": 150000000
+        },
+        "IDE-x86_64.exe": {
+          "baseline_bytes": 73476770,
+          "budget_bytes": 78000000
+        }
+      },
+      "total": {
+        "baseline_bytes": 859853794,
+        "budget_bytes": 905000000
+      }
+    },
+    "remote-server": {
+      "description": "The remote server assets of the remote server release.",
+      "assets": {
+        "wu-remote-server-macos-aarch64.gz": {
+          "baseline_bytes": 26500369,
+          "budget_bytes": 28000000
+        },
+        "wu-remote-server-macos-x86_64.gz": {
+          "baseline_bytes": 28210786,
+          "budget_bytes": 30000000
+        },
+        "wu-remote-server-linux-aarch64.gz": {
+          "baseline_bytes": 27945493,
+          "budget_bytes": 30000000
+        },
+        "wu-remote-server-linux-x86_64.gz": {
+          "baseline_bytes": 31072055,
+          "budget_bytes": 33000000
+        },
+        "wu-remote-server-windows-x86_64.gz": {
+          "baseline_bytes": 29403031,
+          "budget_bytes": 31000000
+        }
+      },
+      "total": {
+        "baseline_bytes": 143131734,
+        "budget_bytes": 152000000
+      }
+    }
+  }
+}
