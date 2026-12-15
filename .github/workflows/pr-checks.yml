@@ -71,6 +71,36 @@ jobs:
             *) echo "::warning::mcp types: unexpected exit $status" ;;
           esac
 
+      # cargo-deny is not installed on the runner, so the script reports
+      # "skipped". Advisory on purpose: install it locally with
+      # cargo install cargo-deny --locked to get the real result.
+      - name: Dependency audit (advisory)
+        run: bash script/dependency-audit
+
+  # Formatting check. The workspace is not fully rustfmt-clean yet (see
+  # CONTRIBUTING.md), so this job reports instead of blocking: a hard gate
+  # would turn every unrelated pull request red until the tree is formatted.
+  # Turn it into a required check once cargo fmt --all has been applied.
+  rustfmt:
+    name: rustfmt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        continue-on-error: true
+        run: |
+          set +e
+          cargo fmt --all --check
+          status=$?
+          set -e
+          if [[ "$status" -ne 0 ]]; then
+            echo "::warning::cargo fmt --all --check reported differences (exit $status). The workspace is not formatted yet; see CONTRIBUTING.md."
+          fi
+
   # The Linux node binary is gitignored, so the offline verifier cannot check
   # the committed tree here. Fetch from the digest manifest first, then verify
   # what actually landed. This proves the build-time path from #12 in CI.
