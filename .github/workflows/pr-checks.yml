@@ -67,7 +67,7 @@ jobs:
           case "$status" in
             0) echo "mcp types: clean" ;;
             1) echo "::warning::mcp types: type errors; see check-mcp-types output" ;;
-            2) echo "mcp types: skipped (tsc unavailable)" ;;
+            2) echo "::warning::mcp types: skipped (tsc unavailable)" ;;
             *) echo "::warning::mcp types: unexpected exit $status" ;;
           esac
 
@@ -84,3 +84,105 @@ jobs:
         run: script/fetch-agent-runtimes --target x86_64-unknown-linux-gnu
       - name: Verify the fetched tree
         run: script/verify-agent-runtimes
+
+  # Most crates in this workspace carry unit tests, but until now only four
+  # of them ever ran on a pull request, so a regression in the others stayed
+  # invisible until somebody ran the tests by hand. This job runs the crates
+  # whose tests need no window, no network and no platform toolchain.
+  #
+  # It is a separate job on purpose. The Clippy (workspace) step above is
+  # where the dependabot minor-and-patch group breaks: one 102 package bump
+  # turns the workspace clippy run red and every later step of that job is
+  # skipped. Keeping the crate tests here means a red Clippy no longer hides
+  # the test results, the new coverage cannot add a second failure mode on
+  # top of that group, and a failing crate is attributable to that crate.
+  #
+  # The crates that need a window, a network or a platform toolchain are not
+  # in this job; they are listed in docs/ci-nightly-crate-tests.md.
+  crate-tests:
+    name: crate tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux dependencies
+        run: ./script/linux
+
+      # Zero risk tier: pure logic crates with no GUI, network or platform
+      # dependency. Measured on a local worktree, whole crate including the
+      # compile step: time_format 83s, scheduler 20s, paths 82s, i18n 19s,
+      # node_runtime 15s, collections 12s, release_channel 40s,
+      # code_runner 98s, cli 35s, theme_importer 17s.
+      - name: Time format unit tests
+        run: cargo test -p time_format --lib
+
+      - name: Scheduler unit tests
+        run: cargo test -p scheduler --lib
+
+      - name: Paths unit tests
+        run: cargo test -p paths --lib
+
+      - name: I18n unit tests
+        run: cargo test -p i18n --lib
+
+      - name: Node runtime unit tests
+        run: cargo test -p node_runtime --lib
+
+      - name: Collections unit tests
+        run: cargo test -p collections --lib
+
+      - name: Release channel unit tests
+        run: cargo test -p release_channel --lib
+
+      - name: Code runner unit tests
+        run: cargo test -p code_runner --lib
+
+      # The CLI tests live in the binary target, so --lib finds no test at
+      # all. They also change the working directory of the process, which
+      # races with the sibling test that reads it, so they run one at a
+      # time.
+      - name: CLI unit tests
+        run: cargo test -p cli -- --test-threads=1
+
+      # The theme importer is a binary crate too.
+      - name: Theme importer unit tests
+        run: cargo test -p theme_importer --bins
+
+      # Lightweight tier: still free of GUI, network and platform needs, and
+      # measured local wall clock of 6s to 34s per crate including the
+      # compile step, so they are cheap enough to run on every pull request.
+      - name: Util unit tests
+        run: cargo test -p util --lib
+
+      - name: Language core unit tests
+        run: cargo test -p language_core --lib
+
+      - name: Path unit tests
+        run: cargo test -p path --lib
+
+      - name: Fuzzy unit tests
+        run: cargo test -p fuzzy --lib
+
+      - name: Fuzzy nucleo unit tests
+        run: cargo test -p fuzzy_nucleo --lib
+
+      - name: Sqlez unit tests
+        run: cargo test -p sqlez --lib
+
+      - name: Zlog unit tests
+        run: cargo test -p zlog --lib
+
+      - name: HTTP client unit tests
+        run: cargo test -p http_client --lib
+
+      - name: Settings content unit tests
+        run: cargo test -p settings_content --lib
+
+      # The provider crate sits on top of git and http_client, but its own
+      # 119 unit tests only build URLs and parse API answers, so they run
+      # without a network. Measured locally at 102s including the compile.
+      - name: Git hosting providers unit tests
+        run: cargo test -p git_hosting_providers --lib
