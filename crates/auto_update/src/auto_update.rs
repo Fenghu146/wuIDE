@@ -264,6 +264,11 @@ pub struct ReleaseAsset {
 }
 
 const GITHUB_RELEASES_API_URL: &str = "https://api.github.com/repos/Fenghu146/wuIDE/releases";
+/// The remote server is published in a release of its own. Its tag is this
+/// prefix in front of the tag of the IDE release, so it does not start with a
+/// "v" and publishing it does not start another run of the release workflow,
+/// which triggers on "v*" tags.
+const REMOTE_SERVER_TAG_PREFIX: &str = "remote-server-";
 
 #[derive(Deserialize)]
 struct GitHubRelease {
@@ -888,9 +893,111 @@ impl AutoUpdater {
         arch: &str,
         cx: &mut AsyncApp,
     ) -> Result<ReleaseAsset> {
-        let release = Self::fetch_release(this, version, cx).await?;
         let http_client = this.read_with(cx, |this, _| this.client.http_client());
+
+        // The remote server is published in a release of its own. The releases
+        // before that carry the server binary in the IDE release, so the IDE
+        // release stays the fallback.
+        if asset == "wu-remote-server" {
+            let releases = Self::remote_server_releases(this, version, cx).await;
+            return Self::find_release_asset(&releases, asset, os, arch, http_client.as_ref())
+                .await;
+        }
+
+        let release = Self::fetch_release(this, version, cx).await?;
         Self::verified_release_asset(&release, asset, os, arch, http_client.as_ref()).await
+    }
+
+    /// The releases that may carry the remote server asset, best first.
+    ///
+    /// The remote server lives in a release of its own since v1.6.0, named
+    /// after the IDE release it belongs to. A client that knows its version
+    /// names that release directly; a client that does not takes the version
+    /// of the IDE release it uses, so both find the same pair. The IDE release
+    /// itself is the last candidate: every release before the split carries
+    /// the remote server in it.
+    async fn remote_server_releases(
+        this: &Entity<Self>,
+        version: Option<Version>,
+        cx: &mut AsyncApp,
+    ) -> Vec<GitHubRelease> {
+        let mut releases = Vec::new();
+
+        let ide_release = match Self::fetch_release(this, version.clone(), cx).await {
+            Ok(release) => Some(release),
+            Err(error) => {
+                log::warn!("Could not read the IDE release: {error:#}");
+                None
+            }
+        };
+
+        for tag in Self::remote_server_release_tags(
+            version.as_ref(),
+            ide_release.as_ref().map(|release| release.tag_name.as_str()),
+        ) {
+            match Self::fetch_release_by_tag(this, &tag, cx).await {
+                Ok(release) => releases.push(release),
+                Err(error) => log::warn!("There is no remote server release {tag}: {error:#}"),
+            }
+        }
+
+        if let Some(release) = ide_release {
+            releases.push(release);
+        }
+
+        releases
+    }
+
+    /// The tags of the releases that may carry the remote server asset.
+    fn remote_server_release_tags(
+        version: Option<&Version>,
+        ide_release_tag: Option<&str>,
+    ) -> Vec<String> {
+        let dedicated_tag = match version {
+            Some(version) => {
+                let mut version = version.clone();
+                version.pre = semver::Prerelease::EMPTY;
+                version.build = semver::BuildMetadata::EMPTY;
+                Some(format!("{REMOTE_SERVER_TAG_PREFIX}v{version}"))
+            }
+            // Without a version, the tag of the IDE release names the release
+            // of the remote server.
+            None => ide_release_tag.map(|tag| format!("{REMOTE_SERVER_TAG_PREFIX}{tag}")),
+        };
+        dedicated_tag.into_iter().collect()
+    }
+
+    /// The asset of the first release that carries it. The error names the
+    /// releases that were searched, because a client that cannot find the
+    /// remote server has to tell the user where it looked.
+    async fn find_release_asset(
+        releases: &[GitHubRelease],
+        asset: &str,
+        os: &str,
+        arch: &str,
+        http_client: &HttpClientWithUrl,
+    ) -> Result<ReleaseAsset> {
+        let asset_name = github_asset_name(asset, os, arch)?;
+        let mut searched = Vec::new();
+        for release in releases {
+            searched.push(release.tag_name.clone());
+            match Self::verified_release_asset(release, asset, os, arch, http_client).await {
+                Ok(release_asset) => return Ok(release_asset),
+                Err(error) => log::warn!(
+                    "The release {} has no usable {asset} asset: {error:#}",
+                    release.tag_name,
+                ),
+            }
+        }
+
+        anyhow::bail!(
+            "no release carries the asset {asset_name}; searched: {}",
+            if searched.is_empty() {
+                "no release".to_string()
+            } else {
+                searched.join(", ")
+            }
+        )
     }
 
     async fn fetch_release(
@@ -898,9 +1005,6 @@ impl AutoUpdater {
         version: Option<Version>,
         cx: &mut AsyncApp,
     ) -> Result<GitHubRelease> {
-        let client = this.read_with(cx, |this, _| this.client.clone());
-        let http_client = client.http_client();
-
         let url = match version {
             Some(mut version) => {
                 version.pre = semver::Prerelease::EMPTY;
@@ -909,6 +1013,25 @@ impl AutoUpdater {
             }
             None => format!("{GITHUB_RELEASES_API_URL}/latest"),
         };
+
+        Self::fetch_release_at_url(this, url, cx).await
+    }
+
+    async fn fetch_release_by_tag(
+        this: &Entity<Self>,
+        tag: &str,
+        cx: &mut AsyncApp,
+    ) -> Result<GitHubRelease> {
+        Self::fetch_release_at_url(this, format!("{GITHUB_RELEASES_API_URL}/tags/{tag}"), cx).await
+    }
+
+    async fn fetch_release_at_url(
+        this: &Entity<Self>,
+        url: String,
+        cx: &mut AsyncApp,
+    ) -> Result<GitHubRelease> {
+        let client = this.read_with(cx, |this, _| this.client.clone());
+        let http_client = client.http_client();
 
         let request = http_client::http::Request::builder()
             .uri(url.as_str())
@@ -1009,7 +1132,10 @@ impl AutoUpdater {
     }
 
     fn tag_version(tag_name: &str) -> &str {
-        tag_name.strip_prefix('v').unwrap_or(tag_name)
+        let tag = tag_name
+            .strip_prefix(REMOTE_SERVER_TAG_PREFIX)
+            .unwrap_or(tag_name);
+        tag.strip_prefix('v').unwrap_or(tag)
     }
 
     async fn update(
@@ -2285,6 +2411,112 @@ mod tests {
         );
 
         assert_eq!(newer_version.unwrap(), Some(fetched_version));
+    }
+
+    fn release_with_remote_server_asset(tag_name: &str, with_asset: bool) -> Result<GitHubRelease> {
+        let asset_name = github_asset_name("wu-remote-server", "linux", "x86_64")?;
+        let assets = if with_asset {
+            serde_json::json!([{
+                "name": asset_name,
+                "browser_download_url": "https://test.example/download",
+                "digest": "",
+            }])
+        } else {
+            serde_json::json!([])
+        };
+
+        serde_json::from_value(serde_json::json!({
+            "tag_name": tag_name,
+            "html_url": "",
+            "assets": assets,
+        }))
+        .context("building a release")
+    }
+
+    #[test]
+    fn test_remote_server_release_tag_follows_the_ide_release() {
+        // A client that knows its version names the release of the remote
+        // server directly.
+        assert_eq!(
+            AutoUpdater::remote_server_release_tags(Some(&Version::new(1, 6, 0)), None),
+            vec!["remote-server-v1.6.0".to_string()]
+        );
+        // A client that does not know its version takes the tag of the IDE
+        // release it uses, which is the case of a Dev build over WSL.
+        assert_eq!(
+            AutoUpdater::remote_server_release_tags(None, Some("v1.6.0")),
+            vec!["remote-server-v1.6.0".to_string()]
+        );
+        assert_eq!(
+            AutoUpdater::remote_server_release_tags(None, Some("v1.6.0-beta.1")),
+            vec!["remote-server-v1.6.0-beta.1".to_string()]
+        );
+        assert!(AutoUpdater::remote_server_release_tags(None, None).is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_remote_server_asset_comes_from_the_release_of_its_own(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+        let result: Result<()> = async {
+            let http_client = FakeHttpClient::create(|_request| async move {
+                Ok(Response::builder().status(404).body("".into())?)
+            });
+
+            // The IDE release of v1.6.0 no longer carries the remote server,
+            // the release of its own does.
+            let ide_release = release_with_remote_server_asset("v1.6.0", false)?;
+            let remote_server_release =
+                release_with_remote_server_asset("remote-server-v1.6.0", true)?;
+
+            let asset = AutoUpdater::find_release_asset(
+                &[ide_release, remote_server_release],
+                "wu-remote-server",
+                "linux",
+                "x86_64",
+                http_client.as_ref(),
+            )
+            .await?;
+
+            assert_eq!(asset.version, "1.6.0");
+            assert_eq!(asset.url, "https://test.example/download");
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            panic!("remote server release test failed: {error:#}");
+        }
+    }
+
+    #[gpui::test]
+    async fn test_missing_remote_server_asset_names_the_searched_releases(
+        cx: &mut TestAppContext,
+    ) {
+        cx.background_executor.allow_parking();
+        let result: Result<()> = async {
+            let http_client = FakeHttpClient::create(|_request| async move {
+                Ok(Response::builder().status(404).body("".into())?)
+            });
+
+            let ide_release = release_with_remote_server_asset("v1.6.0", false)?;
+            let error = AutoUpdater::find_release_asset(
+                &[ide_release],
+                "wu-remote-server",
+                "linux",
+                "x86_64",
+                http_client.as_ref(),
+            )
+            .await
+            .expect_err("the release carries no remote server");
+
+            let message = error.to_string();
+            assert!(message.contains("wu-remote-server-linux-x86_64.gz"), "{message}");
+            assert!(message.contains("v1.6.0"), "{message}");
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            panic!("missing remote server test failed: {error:#}");
+        }
     }
 
     #[test]

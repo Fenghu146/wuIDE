@@ -908,6 +908,16 @@ wu_actions = { codegen-units = 1 }
 debug = "line-tables-only"
 lto = "thin"
 codegen-units = 1
+# The bundle scripts strip the binaries that ship, and they are the only
+# place that can strip them: script/bundle-mac strips the copy of IDE and cli
+# inside the app bundle, script/bundle-linux strips IDE and cli. A strip here
+# would strip the same artifacts a second time, and it would take the debug
+# information out of the IDE binary that script/bundle-mac reads with
+# dsymutil to build IDE.dSYM.zip. It would also reach the proc-macro crates,
+# which is the case script/build-macos works around with -C strip=none.
+# "none" states that policy in one place, so the scripts stay the only thing
+# that strips a shipped binary.
+strip = "none"
 
 [profile.release-fast]
 inherits = "release"
