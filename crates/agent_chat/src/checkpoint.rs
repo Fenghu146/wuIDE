@@ -442,7 +442,10 @@ async fn checkout_id(root: &Path, record: bool) -> Result<CheckoutId> {
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map(|age| u64::try_from(age.as_nanos()).unwrap_or(u64::MAX));
-    let token = checkout_token(&git_dir, record);
+    // Only a filesystem that does not report when the git folder was made
+    // leaves a mark there. Every other one keeps the user's `.git` untouched;
+    // a mark that is already there is still read.
+    let token = checkout_token(&git_dir, record && created.is_none());
     Ok(CheckoutId {
         git_dir,
         created,
@@ -450,8 +453,10 @@ async fn checkout_id(root: &Path, record: bool) -> Result<CheckoutId> {
     })
 }
 
-/// The file in a git directory that names this checkout. Only a capture makes
-/// it: a restore reads it and never writes into a checkout it does not know.
+/// The file in a git directory that names this checkout when its filesystem
+/// does not say when the folder was made. Only a capture on such a filesystem
+/// makes it; a restore reads it and never writes into a checkout it does not
+/// know.
 const CHECKOUT_TOKEN_FILE: &str = "wuide-checkout";
 
 fn checkout_token(git_dir: &Path, record: bool) -> Option<String> {
@@ -509,20 +514,19 @@ fn same_checkout(expected: &CheckoutId, current: &CheckoutId) -> bool {
     if expected.git_dir != current.git_dir {
         return false;
     }
-    // A creation time decides when both sides have one. It does not on
-    // filesystems that do not report it, so the token decides there.
-    if let (Some(expected), Some(current)) = (expected.created, current.created)
-        && expected != current
-    {
-        return false;
-    }
-    match (&expected.token, &current.token) {
+    // A creation time decides when both sides have one. It does not when a
+    // filesystem does not report it, so the token decides then.
+    match (expected.created, current.created) {
         (Some(expected), Some(current)) => expected == current,
-        // The checkout had no identity file, so the creation time above is all
-        // there is.
-        (None, _) => true,
-        // The identity file is gone: another checkout sits in the folder now.
-        (Some(_), None) => false,
+        _ => match (&expected.token, &current.token) {
+            (Some(expected), Some(current)) => expected == current,
+            // Neither side has a creation time and neither has a token, so the
+            // path is all there is.
+            (None, None) => expected.created.is_none() && current.created.is_none(),
+            // A token on one side only: the two cannot be shown to be the
+            // same checkout, so the files stay alone.
+            _ => false,
+        },
     }
 }
 
@@ -1025,9 +1029,23 @@ mod tests {
         let mut checkpoint = capture(store.path(), project.path(), "session-a", 0)
             .await
             .expect("the checkpoint is taken");
-        // A filesystem that does not say when the git folder was made.
         let checkout = checkpoint.checkout.as_mut().unwrap();
+        if checkout.created.is_some() {
+            assert!(
+                checkout.token.is_none(),
+                "a filesystem that reports creation time leaves the git folder alone"
+            );
+            assert!(
+                !checkout.git_dir.join(CHECKOUT_TOKEN_FILE).exists(),
+                "no identity file is written where the creation time is known"
+            );
+        }
+        // A filesystem that does not say when the git folder was made.
+        let git_dir = checkout.git_dir.clone();
         checkout.created = None;
+        if checkout.token.is_none() {
+            checkout.token = checkout_token(&git_dir, true);
+        }
         assert!(
             checkout.token.is_some(),
             "the checkout has an identity file of its own"
@@ -1055,6 +1073,39 @@ mod tests {
             Some("someone else's work"),
             "the other checkout's files must stay as they are"
         );
+    }
+
+    #[test]
+    fn a_token_on_one_side_only_is_not_the_same_checkout() {
+        let git_dir = PathBuf::from("/repo/.git");
+        let id = |created: Option<u64>, token: Option<&str>| CheckoutId {
+            git_dir: git_dir.clone(),
+            created,
+            token: token.map(str::to_string),
+        };
+        // A creation time decides when both sides have one.
+        assert!(same_checkout(&id(Some(1), None), &id(Some(1), Some("a"))));
+        assert!(same_checkout(&id(Some(1), None), &id(Some(1), None)));
+        assert!(!same_checkout(&id(Some(1), None), &id(Some(2), None)));
+        // Where it does not, the token decides.
+        assert!(same_checkout(&id(None, Some("a")), &id(None, Some("a"))));
+        assert!(same_checkout(&id(None, Some("a")), &id(Some(1), Some("a"))));
+        assert!(!same_checkout(&id(None, Some("a")), &id(None, Some("b"))));
+        // A token on one side only is never accepted.
+        assert!(!same_checkout(&id(None, Some("a")), &id(None, None)));
+        assert!(!same_checkout(&id(None, None), &id(None, Some("a"))));
+        assert!(!same_checkout(&id(Some(1), None), &id(None, Some("a"))));
+        assert!(!same_checkout(&id(None, Some("a")), &id(Some(1), None)));
+        // Without a creation time or a token, only the path is compared.
+        assert!(same_checkout(&id(None, None), &id(None, None)));
+        assert!(!same_checkout(&id(Some(1), None), &id(None, None)));
+        // Another git folder is another checkout.
+        let other = CheckoutId {
+            git_dir: PathBuf::from("/other/.git"),
+            created: Some(1),
+            token: None,
+        };
+        assert!(!same_checkout(&id(Some(1), None), &other));
     }
 
     #[gpui::test]
