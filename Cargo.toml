@@ -732,7 +732,7 @@ urlencoding = "2.1.2"
 usvg = { version = "0.46.0", default-features = false }
 uuid = { version = "1.1.2", features = ["v4", "v5", "v7", "serde"] }
 vte = { version = "0.15.0", features = ["ansi"] }
-walkdir = "2.5"
+walkdir = "3.1"
 wasm-encoder = "0.254"
 wasmparser = "0.252"
 wasmtime = { version = "48", default-features = false, features = [
