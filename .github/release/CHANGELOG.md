@@ -4,23 +4,48 @@ All notable user-facing changes to Wu are listed here, newest first.
 
 ## Unreleased
 
+## 1.6.0 - 2026-12-25
+
 **Security**
 
-- The DeepSeek API key is stored in the OS keychain instead of the settings file, and a key already in the file moves there on the first read
+- The DeepSeek API key is stored in the OS keychain instead of the settings file, and a key already in the file moves there on the first read (#53)
+- Automatic updates can verify Ed25519-signed release manifests and reject invalid signatures, version or asset-digest mismatches. Production signing is not enabled yet: releases without a signed manifest still use GitHub's digest, which checks integrity but does not prove publisher identity.
+- Scoped agent repository search rejects symlink or junction targets outside the project root (#75)
+
+**Performance**
+
+- Agent repository search skips building arrays of lines for files that cannot match the query (#75)
+- Generated Node, Pi dependencies and DeepSeek runtimes no longer live in the source checkout; packaging downloads and verifies pinned runtimes by SHA-256. The tracked agents directory shrank from 301.24 MB to 0.32 MB; deployed agent runtimes remain bundled (#75).
+- Pi avoids probing the optional local gateway when usable credentials are already configured, and unchanged generated agent instructions are not rewritten (#78, #81)
+- Folder information scans in the background, shows a calculating state, and publishes one final total instead of repeatedly refreshing the UI; cancellation and the open-descriptor bound are preserved (#87)
 
 **Experience**
 
-- Importing settings from VS Code or Cursor now also imports the keybindings from `keybindings.json`, appends them to the keymap, and names the bindings that have no Wu equivalent in the log; a user with only `keybindings.json` gets them too (#52)
-- Each agent turn now records a file checkpoint before the agent can edit; the session timeline offers "Restore files" to put the worktree back, including deleting the files that turn created (#49)
+- Importing settings from VS Code or Cursor also imports keybindings from `keybindings.json`, appends them to the keymap, and names the bindings that have no Wu equivalent in the log; a user with only `keybindings.json` gets them too (#52, #54)
+- Each agent turn records a file checkpoint before the agent can edit; the session timeline offers "Restore files" to put the worktree back, including deleting the files that turn created (#49, #58)
+- When Pi or DeepSeek lacks credentials on first use, Agent Chat offers to import global Pi configuration or enter a DeepSeek API key, with settings and setup documentation links.
+- Pi and DeepSeek follow common Ask/Don't Ask approval behavior; explicit Pi model-selection failures are displayed instead of silently ignored (#78)
+- Agent identity and bookmark icons, menu shapes and styling are consistent across the Agent Chat panel, model picker, messages and saved chats (#86)
+- WuIDE and compatible Zed configuration paths are recognized as JSONC, including `.wu` and WuIDE settings, keymaps, tasks and debug files (#87)
+- Linux and Windows terminal contexts forward Ctrl+S and Ctrl+T to the terminal (#87)
 
 **Fixes**
 
-- A file restore now waits for running turns and other restores in the same worktree, and refuses a checkpoint saved in another repository or worktree that took over the same path (#64)
-- File restores save a recovery snapshot before overwriting or deleting files and keep it when a restore is interrupted (the recovery manifest under the checkpoint store is logged). Older checkpoints without checkout identity and paths blocked by directory or symlink conflicts are refused rather than overwritten.
+- A file restore waits for running turns and other restores in the same worktree, and refuses a checkpoint saved in another repository or worktree that took over the same path (#64, #65)
+- File restores save a recovery snapshot before overwriting or deleting files and keep it when a restore is interrupted (the recovery manifest under the checkpoint store is logged). Older checkpoints without checkout identity and paths blocked by directory or symlink conflicts are refused rather than overwritten. See [recovery guidance](https://github.com/Fenghu146/wuIDE/blob/main/docs/checkpoint-recovery.md) (#79).
+- Shared agent event handling preserves final streamed output, safely cancels ACP startup, and avoids reporting a successful native fork when unsupported; Pi and DeepSeek use a history-context fallback where necessary (#78)
+- Pi config import and startup mirror use the same inventory and validation; invalid source JSON stops import before overwriting the sandbox, and successful individual file replacements are atomic. Existing mirror state is preserved on failed preflight (#81).
 - Normalize `PATH` casing from the CLI environment on Windows, so extensions work when a shell reports `path` or `Path`
 - Resolve version-managed Node shims to the real executable before starting language servers
 - Escape apostrophes in Windows install paths before passing them to PowerShell during setup
 - Save files correctly on sshfs-win drives
+- Directory traversal for CLI folder comparisons explicitly limits concurrently open directory handles, and deep nested paths are covered by an archive regression test after the walkdir upgrade (#72)
+
+**Maintenance**
+
+- Agent Chat tests use independent in-memory databases to prevent panel-state leakage; PR checks run headless crate tests. The MCP type checker works in a fresh checkout without unpacking bundled runtimes (#67, #82).
+- Windows memory and startup CI stages manifest-verified runtimes before measuring. Documentation distinguishes historical upstream comparisons from WuIDE CI measurements, and clarifies that WuIDE does not require a separate editor account but agent providers can charge for usage (#76, #80).
+- Release packaging preserves and checks third-party notices for bundled agents, Windows native components, static musl and website assets. Desktop and remote-server builds use a strict locked-dependency license report; the release includes license and matching-source references (#91).
 
 ## 1.5.2 - 2026-12-11
 
