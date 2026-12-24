@@ -14,6 +14,27 @@ env:
   CARGO_INCREMENTAL: '0'
 
 jobs:
+  license-notices:
+    name: License notice packaging tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test Unix and PowerShell license generation
+        run: node --test script/licenses/assemble-notices.test.js script/licenses/license-packaging.test.js
+      - name: Install Rust toolchain
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Generate release dependency and asset notices
+        run: script/generate-licenses /tmp/wuide-licenses.md
+      - uses: actions/upload-artifact@v7
+        with:
+          name: verified-license-report
+          path: /tmp/wuide-licenses.md
+          if-no-files-found: error
+
   checks:
     name: clippy, tests, translations
     runs-on: ubuntu-24.04

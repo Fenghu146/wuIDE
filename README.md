@@ -10,7 +10,7 @@
 
 ---
 
-> **This is a personal fork.** It is built from [dstrml/wu](https://github.com/dstrml/wu), which is itself a fork of [Zed](https://github.com/zed-industries/zed). It has been modified: the product is renamed to **WuIDE**, the built-in agent list changed, and it ships its own bundled agent runtimes. See [FORK.md](./FORK.md) for the full list of changes. Releases here are built by this repository's CI from a tagged commit, and the corresponding source is this repository.
+> **This is a personal fork.** It is built from [dstrml/wu](https://github.com/dstrml/wu), which is itself a fork of [Zed](https://github.com/zed-industries/zed). It has been modified: the product is renamed to **WuIDE**, the built-in agent list changed, and it ships its own bundled agent runtimes. See [FORK.md](./FORK.md) for the full list of changes. Releases here are built by this repository's CI from a tagged commit, with source and license links in each release.
 
 WuIDE brings a native Rust editor and five coding-agent integrations into one workspace without requiring a separate editor account or subscription. Configure each agent with your own credentials or existing CLI account; provider usage may still incur charges.
 
@@ -95,7 +95,7 @@ WuIDE builds the same way Zed does. See the [Zed development docs](https://zed.d
 
 ## License and source availability
 
-WuIDE is distributed under **GPL-3.0-or-later**, with Apache-2.0 components where marked. The top-level [LICENSE](./LICENSE) names both; the full texts are [LICENSE-GPL](./LICENSE-GPL) and [LICENSE-APACHE](./LICENSE-APACHE), and [NOTICE](./NOTICE) records the upstream attribution this fork carries. The generated [THIRD-PARTY-NOTICES.txt](./THIRD-PARTY-NOTICES.txt) collects the licenses of Rust dependencies, themes and icons.
+WuIDE is distributed under **GPL-3.0-or-later**, with Apache-2.0 components where marked. The top-level [LICENSE](./LICENSE) names both; the full texts are [LICENSE-GPL](./LICENSE-GPL) and [LICENSE-APACHE](./LICENSE-APACHE), and [NOTICE](./NOTICE) records the upstream attribution this fork carries. The checked-in [THIRD-PARTY-NOTICES.txt](./THIRD-PARTY-NOTICES.txt) is a historical report; current releases generate fresh dependency and asset notices and include separate runtime notices.
 
 Bundled third-party runtimes have their own licenses, shipped alongside them:
 
@@ -104,7 +104,7 @@ Bundled third-party runtimes have their own licenses, shipped alongside them:
 - `pi-acp` — MIT
 - `@earendil-works/pi-coding-agent` — MIT
 
-This is a personal fork, not an upstream release. Because the code is GPL, anyone you give a build to is entitled to the corresponding source. That source is this repository at the release tag — nothing is withheld — so when sharing a build, share the tag it was built from too.
+This is a personal fork, not an upstream release. Because the code is GPL, anyone you give a build to is entitled to the corresponding source. Share the exact release tag, license asset, and applicable corresponding source. The tagged repository contains the project source, build scripts and pinned dependency manifests; preserve and provide other required corresponding source if the archive alone is insufficient. See [distribution compliance checks](docs/license-compliance.md).
 
 ## Acknowledgements
 

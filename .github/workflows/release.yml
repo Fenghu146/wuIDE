@@ -195,6 +195,14 @@ jobs:
           path: |
             target/release/ide-linux-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
+      # Standalone server archives need license/source information too. Reuse
+      # the fresh workspace dependency report from a read-only bundle build.
+      - uses: actions/upload-artifact@v7
+        if: matrix.arch == 'x86_64'
+        with:
+          name: release-licenses
+          path: assets/licenses.md
+          if-no-files-found: error
 
   bundle_windows:
     needs: [check_version, cargo_about]
@@ -330,6 +338,20 @@ jobs:
           merge-multiple: true
       - name: Keep debug symbols out of the release assets
         run: find artifacts -name '*.dSYM.zip' -delete
+      - name: Prepare accompanying release license notices
+        run: |
+          test -s LICENSE-GPL
+          test -s LICENSE-APACHE
+          test -s artifacts/licenses.md
+          {
+            printf 'WuIDE license and third-party notices\nSource commit: https://github.com/%s/tree/%s\n\n' "$GITHUB_REPOSITORY" "$GITHUB_SHA"
+            cat LICENSE-GPL
+            printf '\n\n'
+            cat LICENSE-APACHE
+            printf '\n\n'
+            cat artifacts/licenses.md
+          } > artifacts/release-licenses.txt
+          rm artifacts/licenses.md
       - name: List the assets that would be published
         run: find artifacts -type f -printf '%10s  %p\n' | sort -k2
       - name: Write the release body
@@ -337,6 +359,8 @@ jobs:
         run: |
           {
             cat .github/release/body.md
+            echo
+            echo "**Exact source:** https://github.com/${GITHUB_REPOSITORY}/tree/${GITHUB_SHA}"
             echo
             echo "## What's new"
             echo

@@ -57,3 +57,13 @@ Assets
 
 Theme and icon licenses are recorded in assets/themes/LICENSES and
 assets/icons/LICENSES. Icons added by this fork are recorded there as well.
+
+The DSH native binary's Rust and native dependency notices and supplemental
+npm notices are in crates/wu/resources/agents/licenses/. Package-provided npm
+license and README files are retained during Windows packaging. Native Windows
+components (Microsoft ConPTY/OpenConsole and AMD AGS) have separate notices
+under crates/wu/resources/windows/licenses/.
+
+The bundled notification sounds, fonts, and third-party source notices are
+included in the generated licenses.md alongside the theme and icon notices.
+See docs/license-compliance.md for source locations and distribution checks.

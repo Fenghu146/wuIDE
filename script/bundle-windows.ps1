@@ -9,6 +9,7 @@ Param(
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 . "$PSScriptRoot/lib/timeout.ps1"
+. "$PSScriptRoot/lib/prune-node-modules.ps1"
 
 $buildSuccess = $false
 
@@ -92,18 +93,7 @@ function PrepareForBundle {
         # declarations, markdown docs and test/example trees are about half of node_modules.
         # The copy above is disposable, so pruning it leaves crates\wu\resources\agents intact.
         $bundledNodeModules = "$innoDir\agents\node_modules"
-        $prunableFiles = @(Get-ChildItem -Path $bundledNodeModules -Recurse -File |
-            Where-Object {
-                $_.Extension -in @(".map", ".ts", ".tsbuildinfo", ".md") -or $_.Name -match '\.d\.(m|c)ts$'
-            })
-        $prunableDirs = @(Get-ChildItem -Path $bundledNodeModules -Recurse -Directory |
-            Where-Object { $_.Name -in @("@types", "test", "tests", "__tests__", "examples", "docs") })
-        $prunableFiles | Remove-Item -Force
-        foreach ($dir in $prunableDirs) {
-            if (Test-Path -LiteralPath $dir.FullName) {
-                Remove-Item -LiteralPath $dir.FullName -Recurse -Force
-            }
-        }
+        Remove-PrunableNodeModules -Directory $bundledNodeModules
     }
     if (Test-Path "$workspace\crates\wu\resources\agents\mcp") {
         Copy-Item -Path "$workspace\crates\wu\resources\agents\mcp" -Destination "$innoDir\agents\mcp" -Recurse -Force
@@ -152,6 +142,12 @@ function AssembleLicenseFiles {
         throw "Missing NOTICE; the installer would ship without its attribution notice."
     }
     Copy-Item -Path (Join-Path $workspace "NOTICE") -Destination "$innoDir\NOTICE" -Force
+    Copy-Item -Path (Join-Path $workspace "assets/licenses.md") -Destination "$innoDir\licenses.md" -Force
+    foreach ($part in @("ConPTY.LICENSE", "ConPTY.NOTICE.md", "AMD-AGS.LICENSE", "README.txt")) {
+        if (-not (Test-Path -LiteralPath "$innoDir\licenses\$part")) {
+            throw "Missing Windows native binary notice: $part"
+        }
+    }
 }
 
 function BuildWuAndItsFriends {
