@@ -689,6 +689,16 @@ impl ChatView {
         let Some(checkpoint) = self.session.read(cx).checkpoint_for_turn(turn) else {
             return;
         };
+        if checkpoint.checkout.is_none() {
+            self.session.update(cx, |session, cx| {
+                session.push_notice(
+                    t!("This checkpoint predates checkout verification and cannot be restored safely.").to_string(),
+                    true,
+                    cx,
+                );
+            });
+            return;
+        }
         let answer = window.prompt(
             PromptLevel::Warning,
             &t!("Restore the files to how they were before this turn?"),
@@ -737,7 +747,7 @@ impl ChatView {
                     ),
                     Ok(report) => (
                         t!(
-                            "Restored {count} files. {failed} could not be restored; see the log.",
+                            "Restored {count} files. {failed} could not be restored; the recovery snapshot is listed in the log.",
                             count = report.restored + report.removed,
                             failed = report.failed.len()
                         )
