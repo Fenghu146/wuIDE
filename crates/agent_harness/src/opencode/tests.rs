@@ -12,7 +12,8 @@ use super::v2::{
     normalize_v2_frame_with_session_models,
 };
 use super::*;
-use crate::{TodoItem, TodoStatus, ToolCall};
+use crate::{TodoItem, TodoStatus, ToolCall, UserInputAnswer};
+use futures::StreamExt as _;
 
 #[test]
 fn saved_sessions_skip_children_and_default_titles() {

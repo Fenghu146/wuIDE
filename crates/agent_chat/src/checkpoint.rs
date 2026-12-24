@@ -29,7 +29,7 @@ pub const MAX_CHECKPOINTS: usize = 10;
 pub struct TurnCheckpoint {
     /// The turn this checkpoint was taken before, counted from zero.
     pub turn: usize,
-    /// Commit id in the shadow repository.
+    /// Commit id in the shadow repository, or a retained recovery ref.
     pub commit: String,
     /// The worktree root the checkpoint was taken in.
     pub root: PathBuf,
@@ -96,15 +96,7 @@ pub async fn capture(
     }
 
     stage_worktree(&root, &git_dir, &index).await?;
-    let tree = run(&root, &git_dir, &index, &["write-tree"]).await?;
-    let commit = run(
-        &root,
-        &git_dir,
-        &index,
-        &["commit-tree", tree.trim(), "-m", "wu checkpoint"],
-    )
-    .await?;
-    let commit = commit.trim().to_string();
+    let commit = commit_tree(&root, &git_dir, &index, "wu checkpoint").await?;
     verify_checkout(&root, &checkout).await?;
     run(
         &root,
@@ -141,49 +133,77 @@ pub async fn restore(store: &Path, checkpoint: &TurnCheckpoint) -> Result<Restor
     let git_dir = operation.git_dir.clone();
     let index = operation.index.clone();
 
-    let listed = run_bytes(
-        root,
-        &git_dir,
-        &index,
-        &["ls-tree", "-r", "-z", "--name-only", &checkpoint.commit],
-    )
-    .await?;
-    let snapshot: HashSet<PathBuf> = paths_from_git(&listed)?.into_iter().collect();
+    let snapshot = tree_inventory(root, &git_dir, &index, &checkpoint.commit).await?;
 
-    run(root, &git_dir, &index, &["read-tree", &checkpoint.commit]).await?;
     ensure_same_checkout(root, checkpoint).await?;
-    run(root, &git_dir, &index, &["checkout-index", "-a", "-f"]).await?;
+    verify_restore_paths(root, &snapshot)?;
+
+    let recovery = RecoveryPoint::create(&operation, checkpoint, &snapshot).await?;
+    let result = restore_with_recovery(&operation, checkpoint, &snapshot, &recovery).await;
+    match result {
+        Ok(report) if report.failed.is_empty() => {
+            recovery.discard(&operation, root).await;
+            Ok(report)
+        }
+        Ok(report) => {
+            for (path, reason) in &report.failed {
+                log::warn!(
+                    "checkpoint restore could not remove {}: {reason}",
+                    path.display()
+                );
+            }
+            log::warn!(
+                "partially restored checkpoint; recovery snapshot: {}",
+                recovery.manifest.display()
+            );
+            Ok(report)
+        }
+        Err(error) => Err(error.context(format!(
+            "restore interrupted; recovery snapshot: {}",
+            recovery.manifest.display()
+        ))),
+    }
+}
+
+async fn restore_with_recovery(
+    operation: &Operation,
+    checkpoint: &TurnCheckpoint,
+    snapshot: &TreeInventory,
+    recovery: &RecoveryPoint,
+) -> Result<RestoreReport> {
+    let root = &checkpoint.root;
+    let git_dir = &operation.git_dir;
+    let index = &operation.index;
+    run(root, git_dir, index, &["read-tree", &checkpoint.commit]).await?;
+    ensure_same_checkout(root, checkpoint).await?;
+    verify_restore_paths(root, snapshot)?;
+    run(root, git_dir, index, &["checkout-index", "-a", "-f"]).await?;
     ensure_same_checkout(root, checkpoint).await?;
 
-    // Listed after the checkout puts the checkpoint's ignore rules back: a
-    // file the turn hid in `.gitignore` is only visible under the rules it
-    // added, and a file those rules already ignored is one the turn did not
-    // create.
+    // Apply the checkpoint's ignore rules before inspecting deletion candidates.
+    // A turn may have hidden new files using its own .gitignore. They were not
+    // in the original inventory, so back them up before deleting any of them.
     let current = worktree_inventory(root).await?;
+    recovery
+        .retain_deletion_candidates(operation, checkpoint, snapshot, &current)
+        .await?;
 
     ensure_same_checkout(root, checkpoint).await?;
     let mut report = RestoreReport {
-        restored: snapshot.len(),
+        restored: snapshot.paths.len() - snapshot.gitlinks.len(),
         ..RestoreReport::default()
     };
     for path in paths_from_git(&current)? {
-        if snapshot.contains(&path) {
+        if snapshot.paths.contains(&path) {
             continue;
         }
-        let Some(absolute) = safe_join(root, &path) else {
-            report
-                .failed
-                .push((path, "the path leaves the worktree".to_string()));
-            continue;
+        let absolute = match checked_path(root, &path) {
+            Ok(path) => path,
+            Err(error) => {
+                report.failed.push((path, error.to_string()));
+                continue;
+            }
         };
-        if has_symlinked_parent(root, &path) {
-            // Removing through a symlinked folder could delete a file outside
-            // the worktree. Report it instead of guessing.
-            report
-                .failed
-                .push((path, "a folder on its path is a symlink".to_string()));
-            continue;
-        }
         match std::fs::remove_file(&absolute) {
             Ok(()) => report.removed += 1,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -192,6 +212,226 @@ pub async fn restore(store: &Path, checkpoint: &TurnCheckpoint) -> Result<Restor
     }
 
     Ok(report)
+}
+
+/// Refuse collisions before Git can replace a directory or its parent.
+fn verify_restore_paths(root: &Path, snapshot: &TreeInventory) -> Result<()> {
+    for path in &snapshot.paths {
+        let absolute = checked_path(root, path)?;
+        if !snapshot.gitlinks.contains(path)
+            && std::fs::symlink_metadata(&absolute).is_ok_and(|metadata| metadata.is_dir())
+        {
+            bail!(
+                "restore would replace a directory at {}",
+                absolute.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+struct TreeInventory {
+    paths: HashSet<PathBuf>,
+    gitlinks: HashSet<PathBuf>,
+    names: Vec<u8>,
+}
+
+async fn tree_inventory(
+    root: &Path,
+    git_dir: &Path,
+    index: &Path,
+    commit: &str,
+) -> Result<TreeInventory> {
+    let listed = run_bytes(root, git_dir, index, &["ls-tree", "-r", "-z", commit]).await?;
+    let mut inventory = TreeInventory {
+        paths: HashSet::new(),
+        gitlinks: HashSet::new(),
+        names: Vec::new(),
+    };
+    for entry in git_paths(&listed) {
+        let tab = entry
+            .iter()
+            .position(|&byte| byte == b'\t')
+            .context("invalid shadow tree entry")?;
+        let (metadata, name) = entry.split_at(tab);
+        let name = &name[1..];
+        let path = git_path(name)?;
+        if metadata.starts_with(b"160000 ") {
+            inventory.gitlinks.insert(path.clone());
+        } else {
+            inventory.names.extend_from_slice(name);
+            inventory.names.push(0);
+        }
+        inventory.paths.insert(path);
+    }
+    Ok(inventory)
+}
+
+struct RecoveryPoint {
+    reference: String,
+    manifest: PathBuf,
+}
+
+impl RecoveryPoint {
+    async fn create(
+        operation: &Operation,
+        checkpoint: &TurnCheckpoint,
+        snapshot: &TreeInventory,
+    ) -> Result<Self> {
+        let root = &checkpoint.root;
+        let git_dir = &operation.git_dir;
+        let index = operation.recovery_index();
+        let mut paths = worktree_inventory(root).await?;
+        // The current rules may ignore a path the checkpoint is about to
+        // overwrite. Back up that exact path too, without scanning ignored
+        // trees or copying unrelated local secrets.
+        paths.extend_from_slice(&snapshot.names);
+        stage_listed(root, git_dir, &index, &paths).await?;
+        let commit = commit_tree(root, git_dir, &index, "wu restore recovery").await?;
+        ensure_same_checkout(root, checkpoint).await?;
+
+        let id = uuid::Uuid::new_v4();
+        let reference = format!("refs/checkpoint-recovery/{id}");
+        let directory = git_dir
+            .parent()
+            .context("missing checkpoint store parent")?
+            .join("recoveries");
+        std::fs::create_dir_all(&directory)?;
+        let manifest = directory.join(format!("{id}.json"));
+        let saved = TurnCheckpoint {
+            turn: checkpoint.turn,
+            commit: reference.clone(),
+            root: root.clone(),
+            checkout: checkpoint.checkout.clone(),
+            at: OffsetDateTime::now_utc().unix_timestamp(),
+        };
+        let json = serde_json::to_vec_pretty(&saved)?;
+        let temporary = manifest.with_extension("tmp");
+        let publication = (|| -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)?;
+            std::io::Write::write_all(&mut file, &json)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&temporary, &manifest)
+        })();
+        if let Err(error) = publication {
+            remove_recovery_manifest(&temporary);
+            return Err(error.into());
+        }
+        if let Err(error) = run(root, git_dir, &index, &["update-ref", &reference, &commit]).await {
+            remove_recovery_manifest(&manifest);
+            return Err(error);
+        }
+        log::info!("restore recovery snapshot: {}", manifest.display());
+        Ok(Self {
+            reference,
+            manifest,
+        })
+    }
+
+    async fn retain_deletion_candidates(
+        &self,
+        operation: &Operation,
+        checkpoint: &TurnCheckpoint,
+        snapshot: &TreeInventory,
+        current: &[u8],
+    ) -> Result<()> {
+        let root = &checkpoint.root;
+        let git_dir = &operation.git_dir;
+        let index = operation.recovery_index();
+        let backed_up = tree_inventory(root, git_dir, &index, &self.reference).await?;
+        let mut extra = Vec::new();
+        for bytes in git_paths(current) {
+            let path = git_path(bytes)?;
+            if snapshot.paths.contains(&path) || backed_up.paths.contains(&path) {
+                continue;
+            }
+            let Ok(absolute) = checked_path(root, &path) else {
+                // Unsafe paths are never deletion candidates in practice.
+                continue;
+            };
+            match std::fs::symlink_metadata(&absolute) {
+                Ok(metadata) if !metadata.is_dir() => {
+                    extra.extend_from_slice(bytes);
+                    extra.push(0);
+                }
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("reading {}", absolute.display()));
+                }
+            }
+        }
+        if !extra.is_empty() {
+            stage_listed(root, git_dir, &index, &extra).await?;
+            let commit = commit_tree(root, git_dir, &index, "wu restore recovery").await?;
+            ensure_same_checkout(root, checkpoint).await?;
+            // Keep the manifest stable; this ref is advanced before removal.
+            run(
+                root,
+                git_dir,
+                &index,
+                &["update-ref", &self.reference, &commit],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn discard(self, operation: &Operation, root: &Path) {
+        // Remove metadata first. A crash between these steps leaves an extra
+        // ref, not a manifest pointing at an object Git may collect.
+        if let Err(error) = std::fs::remove_file(&self.manifest) {
+            log::warn!(
+                "could not remove recovery manifest {}: {error}",
+                self.manifest.display()
+            );
+            return;
+        }
+        if let Err(error) = run(
+            root,
+            &operation.git_dir,
+            &operation.index,
+            &["update-ref", "-d", &self.reference],
+        )
+        .await
+        {
+            log::warn!(
+                "could not remove recovery ref {}: {error:#}",
+                self.reference
+            );
+        }
+    }
+}
+
+fn remove_recovery_manifest(path: &Path) {
+    if let Err(error) = std::fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!(
+            "could not remove recovery manifest {}: {error}",
+            path.display()
+        );
+    }
+}
+
+async fn commit_tree(root: &Path, git_dir: &Path, index: &Path, message: &str) -> Result<String> {
+    let tree = run(root, git_dir, index, &["write-tree"]).await?;
+    let commit = run(
+        root,
+        git_dir,
+        index,
+        &["commit-tree", tree.trim(), "-m", message],
+    )
+    .await?;
+    Ok(commit.trim().to_string())
 }
 
 /// Returns the worktree that contains `start`, if there is one.
@@ -322,11 +562,19 @@ impl Operation {
             _lock: lock,
         }
     }
+
+    fn recovery_index(&self) -> PathBuf {
+        self.index.with_extension("recovery-index")
+    }
 }
 
 impl Drop for Operation {
     fn drop(&mut self) {
-        for path in [&self.index, &self.index.with_extension("paths")] {
+        for path in [
+            &self.index,
+            &self.recovery_index(),
+            &self.index.with_extension("paths"),
+        ] {
             if let Err(error) = std::fs::remove_file(path)
                 && error.kind() != std::io::ErrorKind::NotFound
             {
@@ -559,10 +807,10 @@ fn checkout_token(git_dir: &Path, record: bool) -> Option<String> {
 
 /// Refuses the restore when another repository or worktree now holds the root.
 async fn ensure_same_checkout(root: &Path, checkpoint: &TurnCheckpoint) -> Result<()> {
-    let Some(expected) = &checkpoint.checkout else {
-        // Taken before checkouts were recorded; the path is all there is.
-        return Ok(());
-    };
+    let expected = checkpoint
+        .checkout
+        .as_ref()
+        .context("the checkpoint predates checkout verification and cannot be restored safely")?;
     verify_checkout(root, expected).await
 }
 
@@ -617,15 +865,21 @@ async fn worktree_inventory(worktree: &Path) -> Result<Vec<u8>> {
 
 async fn stage_worktree(worktree: &Path, git_dir: &Path, index: &Path) -> Result<()> {
     let listed = worktree_inventory(worktree).await?;
+    stage_listed(worktree, git_dir, index, &listed).await
+}
+
+async fn stage_listed(worktree: &Path, git_dir: &Path, index: &Path, listed: &[u8]) -> Result<()> {
     let mut paths = Vec::new();
-    for bytes in listed
-        .split(|&byte| byte == 0)
-        .filter(|path| !path.is_empty())
-    {
+    for bytes in git_paths(listed) {
         let path = git_path(bytes)?;
         let absolute = safe_join(worktree, &path)
             .with_context(|| format!("path leaves the worktree: {}", path.display()))?;
         match std::fs::symlink_metadata(&absolute) {
+            // A tracked file may now be a directory. git add on the directory
+            // would recursively stage ignored descendants; its actual files
+            // already appear separately in the inventory. Nested repos are
+            // the one directory entry Git stores as a gitlink.
+            Ok(metadata) if metadata.is_dir() && !absolute.join(".git").exists() => {}
             Ok(_) => {
                 paths.extend_from_slice(bytes);
                 paths.push(0);
@@ -644,7 +898,9 @@ async fn stage_worktree(worktree: &Path, git_dir: &Path, index: &Path) -> Result
     }
     if paths.is_empty() {
         // write-tree requires an index, even for an empty worktree.
-        run(worktree, git_dir, index, &["read-tree", "--empty"]).await?;
+        if !index.is_file() {
+            run(worktree, git_dir, index, &["read-tree", "--empty"]).await?;
+        }
         return Ok(());
     }
 
@@ -753,35 +1009,48 @@ fn git_path(bytes: &[u8]) -> Result<PathBuf> {
     }
 }
 
-fn paths_from_git(listed: &[u8]) -> Result<Vec<PathBuf>> {
+fn git_paths(listed: &[u8]) -> impl Iterator<Item = &[u8]> {
     listed
         .split(|&byte| byte == 0)
         .filter(|path| !path.is_empty())
-        .map(git_path)
-        .collect()
 }
 
-/// True when a folder between `root` and `path` is a symlink, so removing the
-/// file could reach outside the worktree.
-fn has_symlinked_parent(root: &Path, path: &Path) -> bool {
+fn paths_from_git(listed: &[u8]) -> Result<Vec<PathBuf>> {
+    git_paths(listed).map(git_path).collect()
+}
+
+/// Reject a path whose existing parents are symlinks, reparse points or
+/// ordinary files, and stop if a parent's metadata cannot be read.
+fn checked_path(root: &Path, path: &Path) -> Result<PathBuf> {
+    let absolute = safe_join(root, path)
+        .with_context(|| format!("path leaves the worktree: {}", path.display()))?;
     let mut current = root.to_path_buf();
     let mut components = path.components().peekable();
     while let Some(component) = components.next() {
         if components.peek().is_none() {
-            // The file itself: removing a symlink removes only the link.
-            return false;
+            break;
         }
-        let Component::Normal(name) = component else {
-            return true;
-        };
-        current.push(name);
+        current.push(component.as_os_str());
         match std::fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.is_symlink() => return true,
-            Ok(_) => {}
-            Err(_) => return false,
+            Ok(metadata) => {
+                #[cfg(windows)]
+                let is_reparse_point = {
+                    use std::os::windows::fs::MetadataExt as _;
+                    metadata.file_attributes() & 0x400 != 0
+                };
+                #[cfg(not(windows))]
+                let is_reparse_point = false;
+                if !metadata.is_dir() || metadata.is_symlink() || is_reparse_point {
+                    bail!("unsafe parent directory {}", current.display());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", current.display()));
+            }
         }
     }
-    false
+    Ok(absolute)
 }
 
 /// Joins a repository-relative path, refusing anything that would leave the
@@ -893,6 +1162,21 @@ mod tests {
         assert_eq!(report.restored, 2);
         assert_eq!(report.removed, 1);
         assert!(report.failed.is_empty());
+        let git_dir = shadow_git_dir(store.path(), project.path());
+        let directory = git_dir.parent().unwrap().join("recoveries");
+        assert!(std::fs::read_dir(directory).unwrap().next().is_none());
+        assert!(
+            git_output(
+                project.path(),
+                &[
+                    "--git-dir",
+                    git_dir.to_str().unwrap(),
+                    "for-each-ref",
+                    "refs/checkpoint-recovery/"
+                ]
+            )
+            .is_empty()
+        );
     }
 
     #[gpui::test]
@@ -1442,6 +1726,180 @@ mod tests {
         assert_eq!(refs.lines().count(), 2);
         restore(store.path(), &saved).await.unwrap();
         assert_eq!(written(project.path(), "a.txt").as_deref(), Some("saved"));
+    }
+
+    #[gpui::test]
+    async fn interrupted_restore_keeps_the_preimage_including_hidden_deletions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let project = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        init_repo(project.path());
+        std::fs::write(project.path().join(".gitignore"), "keep.secret\n").unwrap();
+        std::fs::write(project.path().join("before.txt"), "before").unwrap();
+        let checkpoint = capture(store.path(), project.path(), "session-a", 0)
+            .await
+            .unwrap();
+
+        std::fs::write(
+            project.path().join(".gitignore"),
+            "keep.secret\nbefore.txt\nnew.txt\n",
+        )
+        .unwrap();
+        std::fs::write(project.path().join("before.txt"), "modified while ignored").unwrap();
+        std::fs::write(project.path().join("new.txt"), "created while ignored").unwrap();
+        std::fs::write(project.path().join("keep.secret"), "unrelated ignored data").unwrap();
+
+        // Exercise the same guarded operations as restore, then simulate the
+        // process stopping after mutation but before recovery cleanup.
+        let operation = Operation::begin(store.path(), project.path()).await;
+        let snapshot = tree_inventory(
+            project.path(),
+            &operation.git_dir,
+            &operation.index,
+            &checkpoint.commit,
+        )
+        .await
+        .unwrap();
+        let recovery = RecoveryPoint::create(&operation, &checkpoint, &snapshot)
+            .await
+            .unwrap();
+        let report = restore_with_recovery(&operation, &checkpoint, &snapshot, &recovery)
+            .await
+            .unwrap();
+        assert!(report.failed.is_empty());
+        assert_eq!(written(project.path(), "new.txt"), None);
+        let backed_up = tree_inventory(
+            project.path(),
+            &operation.git_dir,
+            &operation.index,
+            &recovery.reference,
+        )
+        .await
+        .unwrap();
+        assert!(backed_up.paths.contains(Path::new("new.txt")));
+        assert!(!backed_up.paths.contains(Path::new("keep.secret")));
+        let manifest = recovery.manifest.clone();
+        drop(operation);
+        drop(recovery);
+
+        // The new process can load the durable manifest; it names both the
+        // shadow ref and the checkout in which it is safe to recover.
+        let saved: TurnCheckpoint =
+            serde_json::from_slice(&std::fs::read(manifest).unwrap()).unwrap();
+        let report = restore(store.path(), &saved).await.unwrap();
+        assert!(report.failed.is_empty());
+        assert_eq!(
+            written(project.path(), "before.txt").as_deref(),
+            Some("modified while ignored")
+        );
+        assert_eq!(
+            written(project.path(), "new.txt").as_deref(),
+            Some("created while ignored")
+        );
+        assert_eq!(
+            written(project.path(), "keep.secret").as_deref(),
+            Some("unrelated ignored data")
+        );
+    }
+
+    #[gpui::test]
+    async fn partial_restore_retains_recovery_and_never_stages_unrelated_ignored_files(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let project = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        init_repo(project.path());
+        std::fs::write(project.path().join(".gitignore"), "*.secret\n").unwrap();
+        std::fs::write(project.path().join("obsolete"), "tracked file").unwrap();
+        git(project.path(), &["add", "obsolete", ".gitignore"]);
+        git(project.path(), &["commit", "--quiet", "-m", "base"]);
+        std::fs::remove_file(project.path().join("obsolete")).unwrap();
+        let checkpoint = capture(store.path(), project.path(), "session-a", 0)
+            .await
+            .unwrap();
+
+        std::fs::create_dir(project.path().join("obsolete")).unwrap();
+        std::fs::write(project.path().join("obsolete/visible"), "new").unwrap();
+        std::fs::write(project.path().join("obsolete/ignored.secret"), "private").unwrap();
+        let report = restore(store.path(), &checkpoint).await.unwrap();
+        assert!(
+            report
+                .failed
+                .iter()
+                .any(|(path, _)| path == Path::new("obsolete"))
+        );
+        assert_eq!(
+            written(project.path(), "obsolete/ignored.secret").as_deref(),
+            Some("private")
+        );
+
+        let git_dir = shadow_git_dir(store.path(), project.path());
+        let directory = git_dir.parent().unwrap().join("recoveries");
+        let mut manifests = std::fs::read_dir(directory).unwrap();
+        let manifest = manifests.next().unwrap().unwrap().path();
+        assert!(manifests.next().is_none());
+        let saved: TurnCheckpoint =
+            serde_json::from_slice(&std::fs::read(manifest).unwrap()).unwrap();
+        let tree = git_output(
+            project.path(),
+            &[
+                "--git-dir",
+                git_dir.to_str().unwrap(),
+                "ls-tree",
+                "-r",
+                "--name-only",
+                &saved.commit,
+            ],
+        );
+        assert!(tree.contains("obsolete/visible"));
+        assert!(!tree.contains("ignored.secret"));
+    }
+
+    #[gpui::test]
+    async fn legacy_checkpoint_is_refused_before_writing(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let project = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        init_repo(project.path());
+        std::fs::write(project.path().join("a.txt"), "before").unwrap();
+        let mut checkpoint = capture(store.path(), project.path(), "session-a", 0)
+            .await
+            .unwrap();
+        checkpoint.checkout = None;
+        std::fs::write(project.path().join("a.txt"), "current work").unwrap();
+        assert!(restore(store.path(), &checkpoint).await.is_err());
+        assert_eq!(
+            written(project.path(), "a.txt").as_deref(),
+            Some("current work")
+        );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn symlink_parent_is_refused_before_writing(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let project = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        init_repo(project.path());
+        std::fs::create_dir(project.path().join("dir")).unwrap();
+        std::fs::write(project.path().join("dir/a.txt"), "before").unwrap();
+        let checkpoint = capture(store.path(), project.path(), "session-a", 0)
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(project.path().join("dir")).unwrap();
+        std::fs::write(outside.path().join("a.txt"), "outside").unwrap();
+        std::os::unix::fs::symlink(outside.path(), project.path().join("dir")).unwrap();
+        assert!(restore(store.path(), &checkpoint).await.is_err());
+        assert_eq!(written(outside.path(), "a.txt").as_deref(), Some("outside"));
+        assert!(
+            std::fs::symlink_metadata(project.path().join("dir"))
+                .unwrap()
+                .is_symlink()
+        );
     }
 
     #[gpui::test]

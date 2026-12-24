@@ -16,7 +16,7 @@ use workspace::{ModalView, Toast, Workspace, notifications::NotificationId};
 use crate::{
     AgentChatSettings, AgentKind,
     agent_panel::{chat_roots, format_time_ago, open_chat, store_for},
-    model_picker::agent_icon,
+    chat_style::agent_icon,
     session::AgentStore,
 };
 

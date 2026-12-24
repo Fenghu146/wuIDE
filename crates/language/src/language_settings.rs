@@ -747,6 +747,30 @@ mod tests {
     use util::rel_path::rel_path;
 
     #[gpui::test]
+    fn test_default_wuide_configuration_files_use_jsonc(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let mut store = SettingsStore::new(cx, &settings::default_settings());
+            store.register_setting::<AllLanguageSettings>();
+            let settings = store.get::<AllLanguageSettings>(None);
+            let (matcher, _) = settings.file_types.get("JSONC").unwrap();
+
+            for path in [
+                ".wu/settings.json",
+                "project/.wu/tasks.json",
+                "project/.zed/debug.json",
+                "/home/example/.config/wuide/settings.json",
+                "Users/example/AppData/Roaming/WuIDE/keymap.json",
+                "/home/example/.config/wu/settings.json",
+                "/home/example/.config/Zed/settings.json",
+            ] {
+                assert!(matcher.is_match(path), "{path}");
+            }
+            assert!(!matcher.is_match("project/settings.json"));
+            assert!(!matcher.is_match("project/.wu/notes.txt"));
+        });
+    }
+
+    #[gpui::test]
     fn test_file_types_preserves_valid_patterns(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let mut store = SettingsStore::new(cx, &settings::default_settings());

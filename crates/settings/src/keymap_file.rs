@@ -1574,6 +1574,33 @@ mod tests {
     gpui::actions!(test_keymap_file, [StringAction, InputAction]);
 
     #[test]
+    fn terminal_forwards_control_s_and_t_on_windows_and_linux() {
+        for asset in [
+            "keymaps/default-linux.json",
+            "keymaps/default-windows.json",
+        ] {
+            let keymap = KeymapFile::parse(
+                super::asset_str::<super::SettingsAssets>(asset).as_ref(),
+            )
+            .unwrap();
+            for key in ["ctrl-s", "ctrl-t"] {
+                let actions = keymap
+                    .0
+                    .iter()
+                    .filter(|section| section.context == "Terminal")
+                    .filter_map(|section| section.bindings.as_ref()?.get(key))
+                    .collect::<Vec<_>>();
+                assert_eq!(actions.len(), 1, "{asset}: {key}");
+                assert_eq!(
+                    actions[0].0,
+                    serde_json::json!(["terminal::SendKeystroke", key]),
+                    "{asset}: {key}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn can_deserialize_keymap_with_trailing_comma() {
         let json = indoc::indoc! {"[
               // Standard macOS bindings

@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::StreamExt;
 use futures::stream::BoxStream;
 use i18n::{n, t};
 use serde_json::{Value, json};
@@ -16,9 +15,10 @@ use tokio::io::AsyncBufReadExt;
 use tokio::sync::mpsc;
 
 use crate::{
-    AgentEvent, DoneStatus, ExternalSession, HarnessId, Model, ModelOption, ModelOptionChoice,
-    PermissionMode, ReasoningLevel, RunRequest, Skill, SkillRef, SlashCommand, SteeringMode,
-    UserInputAnswer, UserInputQuestion,
+    AgentEvent, DoneStatus, EventSender, ExternalSession, HarnessId, Model, ModelOption,
+    ModelOptionChoice, PermissionMode, ReasoningLevel, RunRequest, Skill, SkillRef, SlashCommand,
+    SteeringMode, UserInputQuestion, new_message_id, rotate_message_id as rotate,
+    send_event as send, send_final,
 };
 
 use crate::jsonrpc::{Incoming, RpcClient};
@@ -646,7 +646,7 @@ impl CodexHarness {
         }
 
         let (client, incoming) = RpcClient::new(stdin, stdout);
-        let (event_tx, event_rx) = mpsc::channel::<Result<AgentEvent, HarnessError>>(256);
+        let (event_tx, events) = crate::event_stream();
         tokio::spawn(run_session(Session {
             child,
             client,
@@ -659,10 +659,7 @@ impl CodexHarness {
             stderr_tail,
         }));
 
-        Ok(futures::stream::unfold(event_rx, |mut rx| async move {
-            rx.recv().await.map(|ev| (ev, rx))
-        })
-        .boxed())
+        Ok(events)
     }
 }
 
@@ -670,7 +667,7 @@ struct Session {
     child: Child,
     client: RpcClient,
     incoming: mpsc::Receiver<Incoming>,
-    event_tx: mpsc::Sender<Result<AgentEvent, HarnessError>>,
+    event_tx: EventSender,
     controls: RunControls,
     request: RunRequest,
     interrupt_grace: Duration,
@@ -722,25 +719,6 @@ impl TurnRouter {
         while self.completed.len() > 32 {
             self.completed.pop_front();
         }
-    }
-}
-
-fn new_message_id() -> String {
-    uuid::Uuid::new_v4().to_string()
-}
-
-fn rotate(id: &mut String) -> (String, String) {
-    let prev = std::mem::replace(id, new_message_id());
-    (prev, id.clone())
-}
-
-async fn send(tx: &mpsc::Sender<Result<AgentEvent, HarnessError>>, ev: AgentEvent) -> bool {
-    tx.send(Ok(ev)).await.is_ok()
-}
-
-async fn send_final(tx: &mpsc::Sender<Result<AgentEvent, HarnessError>>, ev: AgentEvent) {
-    if !send(tx, ev).await {
-        tracing::debug!(target: "agent_harness::codex", "event receiver gone, dropping final event");
     }
 }
 
@@ -1567,7 +1545,7 @@ async fn steer_as_new_turn(
     client: &RpcClient,
     params: Value,
     router: &mut TurnRouter,
-    event_tx: &mpsc::Sender<Result<AgentEvent, HarnessError>>,
+    event_tx: &EventSender,
     assistant_message_id: &mut String,
     done_current: &mut bool,
     revertable: bool,
@@ -1600,11 +1578,7 @@ async fn steer_as_new_turn(
     }
 }
 
-type RequestInputFn = Box<
-    dyn Fn(Vec<UserInputQuestion>) -> tokio::sync::oneshot::Receiver<Vec<UserInputAnswer>>
-        + Send
-        + Sync,
->;
+use crate::RequestInputFn;
 
 /// Every request must get a reply or the app server stalls waiting for it.
 fn permission_sandbox(permission: PermissionMode) -> crate::SandboxLevel {
@@ -1690,12 +1664,7 @@ fn handle_server_request(
             let answers = (request_input)(vec![question.clone()])
                 .await
                 .unwrap_or_default();
-            let allow = answers.iter().any(|a| {
-                a.question_id == question.id
-                    && a.labels
-                        .iter()
-                        .any(|l| l.eq_ignore_ascii_case(crate::claude::PERMISSION_ALLOW))
-            });
+            let allow = crate::permission_granted(&question.id, &answers);
             client.respond(
                 &id,
                 if allow {
@@ -1731,12 +1700,7 @@ fn handle_server_request(
         let answers = (request_input)(vec![question.clone()])
             .await
             .unwrap_or_default();
-        let accept = answers.iter().any(|a| {
-            a.question_id == question.id
-                && a.labels
-                    .iter()
-                    .any(|l| l.eq_ignore_ascii_case(crate::claude::PERMISSION_ALLOW))
-        });
+        let accept = crate::permission_granted(&question.id, &answers);
         client.respond(
             &id,
             json!({ "decision": if accept { "accept" } else { "decline" } }),
@@ -1912,23 +1876,11 @@ fn permissions_question(params: &Value) -> UserInputQuestion {
     {
         question = format!("{question}\n\n{reason}");
     }
-    UserInputQuestion {
-        id: new_message_id(),
-        header: crate::claude::PERMISSION_HEADER.to_owned(),
-        question,
-        options: vec![
-            crate::claude::PERMISSION_ALLOW.into(),
-            crate::claude::PERMISSION_DENY.into(),
-        ],
-        prefill: None,
-        multiline: false,
-        accepts_typed_answer: false,
-        multi_select: false,
-    }
+    crate::permission_prompt(question)
 }
 
 fn approval_question(method: &str, params: &Value) -> UserInputQuestion {
-    let (header, question) = if method.contains("commandExecution") {
+    let question = if method.contains("commandExecution") {
         let command = match params.get("command") {
             Some(Value::String(s)) => s.clone(),
             Some(Value::Array(parts)) => parts
@@ -1938,18 +1890,15 @@ fn approval_question(method: &str, params: &Value) -> UserInputQuestion {
                 .join(" "),
             _ => String::new(),
         };
-        (
-            crate::claude::PERMISSION_HEADER.to_owned(),
-            if command.is_empty() {
-                t!("Codex wants to run a command. Allow it?").to_string()
-            } else {
-                t!(
-                    "Codex wants to run `{command}`. Allow it?",
-                    command = command
-                )
-                .to_string()
-            },
-        )
+        if command.is_empty() {
+            t!("Codex wants to run a command. Allow it?").to_string()
+        } else {
+            t!(
+                "Codex wants to run `{command}`. Allow it?",
+                command = command
+            )
+            .to_string()
+        }
     } else {
         let paths: Vec<&str> = params
             .get("changes")
@@ -1959,32 +1908,17 @@ fn approval_question(method: &str, params: &Value) -> UserInputQuestion {
             .iter()
             .filter_map(|c| c.get("path").and_then(Value::as_str))
             .collect();
-        (
-            crate::claude::PERMISSION_HEADER.to_owned(),
-            if paths.is_empty() {
-                t!("Codex wants to modify files. Allow it?").to_string()
-            } else {
-                t!(
-                    "Codex wants to modify {paths}. Allow it?",
-                    paths = paths.join(", ")
-                )
-                .to_string()
-            },
-        )
+        if paths.is_empty() {
+            t!("Codex wants to modify files. Allow it?").to_string()
+        } else {
+            t!(
+                "Codex wants to modify {paths}. Allow it?",
+                paths = paths.join(", ")
+            )
+            .to_string()
+        }
     };
-    UserInputQuestion {
-        id: new_message_id(),
-        header,
-        question,
-        options: vec![
-            crate::claude::PERMISSION_ALLOW.into(),
-            crate::claude::PERMISSION_DENY.into(),
-        ],
-        prefill: None,
-        multiline: false,
-        accepts_typed_answer: false,
-        multi_select: false,
-    }
+    crate::permission_prompt(question)
 }
 
 use crate::shutdown_child;

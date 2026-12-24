@@ -12,7 +12,7 @@ use ui::{ElevationIndex, Modal, ModalFooter, ModalHeader, Section, prelude::*};
 use util::size::format_file_size;
 use workspace::ModalView;
 
-const PROGRESS_INTERVAL: usize = 256;
+const CLOSED_CHECK_INTERVAL: usize = 256;
 
 enum Kind {
     File,
@@ -32,7 +32,6 @@ struct FolderTotals {
     size: u64,
     files: usize,
     folders: usize,
-    scanning: bool,
 }
 
 enum State {
@@ -99,16 +98,10 @@ impl FileInfoModal {
         match progress {
             Progress::Details(Err(error), _) => self.state = State::Failed(error),
             Progress::Details(Ok(details), size) => {
-                let totals = matches!(details.kind, Kind::Folder).then(|| FolderTotals {
-                    size: 0,
-                    files: 0,
-                    folders: 0,
-                    scanning: true,
-                });
                 self.state = State::Loaded {
                     details,
                     size,
-                    totals,
+                    totals: None,
                 };
             }
             Progress::Totals(new_totals) => {
@@ -167,12 +160,7 @@ impl FileInfoModal {
 
         match totals {
             Some(totals) => {
-                let size_text = if totals.scanning {
-                    t!("{size} (calculating…)", size = format_size(totals.size)).to_string()
-                } else {
-                    format_size(totals.size)
-                };
-                rows.push((t!("Size"), size_text));
+                rows.push((t!("Size"), format_size(totals.size)));
                 rows.push((
                     t!("Contains"),
                     t!(
@@ -182,6 +170,10 @@ impl FileInfoModal {
                     )
                     .to_string(),
                 ));
+            }
+            None if matches!(details.kind, Kind::Folder) => {
+                rows.push((t!("Size"), t!("Calculating…").to_string()));
+                rows.push((t!("Contains"), t!("Calculating…").to_string()));
             }
             None => rows.push((t!("Size"), format_size(*size))),
         }
@@ -295,7 +287,6 @@ fn load(path: PathBuf, progress_tx: mpsc::UnboundedSender<Progress>) {
         size: 0,
         files: 0,
         folders: 0,
-        scanning: true,
     };
     let mut visited = 0;
     for entry in walkdir::WalkDir::new(&path)
@@ -303,6 +294,10 @@ fn load(path: PathBuf, progress_tx: mpsc::UnboundedSender<Progress>) {
         .min_depth(1)
         .into_iter()
     {
+        visited += 1;
+        if visited % CLOSED_CHECK_INTERVAL == 0 && progress_tx.is_closed() {
+            return;
+        }
         let Ok(entry) = entry else {
             continue;
         };
@@ -315,23 +310,7 @@ fn load(path: PathBuf, progress_tx: mpsc::UnboundedSender<Progress>) {
                 totals.size += metadata.len();
             }
         }
-        visited += 1;
-        if visited % PROGRESS_INTERVAL == 0 {
-            let snapshot = FolderTotals {
-                size: totals.size,
-                files: totals.files,
-                folders: totals.folders,
-                scanning: true,
-            };
-            if progress_tx
-                .unbounded_send(Progress::Totals(snapshot))
-                .is_err()
-            {
-                return;
-            }
-        }
     }
-    totals.scanning = false;
     progress_tx.unbounded_send(Progress::Totals(totals)).ok();
 }
 
@@ -419,5 +398,54 @@ fn folder_count_text(count: usize) -> SharedString {
         t!("1 folder")
     } else {
         t!("{count} folders", count = count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_scan_publishes_one_final_total() {
+        let folder = tempfile::tempdir().unwrap();
+        let nested = folder.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        for index in 0..600 {
+            std::fs::write(nested.join(index.to_string()), b"abc").unwrap();
+        }
+        let (sender, receiver) = mpsc::unbounded();
+        load(folder.path().to_path_buf(), sender);
+        let progress = futures::executor::block_on(receiver.collect::<Vec<_>>());
+        assert_eq!(progress.len(), 2);
+        assert!(matches!(
+            &progress[0],
+            Progress::Details(Ok(details), _) if matches!(details.kind, Kind::Folder)
+        ));
+        let Progress::Totals(totals) = &progress[1] else {
+            panic!("expected final folder totals");
+        };
+        assert_eq!((totals.files, totals.folders, totals.size), (600, 1, 1800));
+    }
+
+    #[test]
+    fn file_and_missing_path_keep_single_details_message() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("file");
+        std::fs::write(&file, b"abc").unwrap();
+        let (sender, receiver) = mpsc::unbounded();
+        load(file, sender);
+        let progress = futures::executor::block_on(receiver.collect::<Vec<_>>());
+        assert!(matches!(
+            progress.as_slice(),
+            [Progress::Details(Ok(details), 3)] if matches!(details.kind, Kind::File)
+        ));
+
+        let (sender, receiver) = mpsc::unbounded();
+        load(folder.path().join("missing"), sender);
+        let progress = futures::executor::block_on(receiver.collect::<Vec<_>>());
+        assert!(matches!(
+            progress.as_slice(),
+            [Progress::Details(Err(_), 0)]
+        ));
     }
 }

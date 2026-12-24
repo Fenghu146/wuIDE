@@ -10,7 +10,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::StreamExt;
 use futures::stream::BoxStream;
 use i18n::{n, t};
 use serde_json::Value;
@@ -31,38 +30,11 @@ use wire::{
     control_response_line, deny_response,
 };
 
-pub const PERMISSION_ALLOW: &str = "Allow";
-pub const PERMISSION_DENY: &str = "Deny";
-pub const PERMISSION_HEADER: &str = "Permission";
+pub use crate::{PERMISSION_ALLOW, PERMISSION_DENY, PERMISSION_HEADER};
 pub const QUESTION_HEADER: &str = n!("Question");
 
 fn permission_question(tool_name: &str, input: &Value) -> UserInputQuestion {
-    let call = normalize::decode_tool_use(tool_name, input);
-    let question = match &call {
-        crate::ToolCall::Exec { command } => t!("Run `{command}`?", command = command),
-        crate::ToolCall::WriteFile { path, .. } => t!("Write {path}?", path = path),
-        crate::ToolCall::EditFile { path, .. } => t!("Edit {path}?", path = path),
-        crate::ToolCall::ReadFile { path } => t!("Read {path}?", path = path),
-        crate::ToolCall::WebFetch { url, .. } => t!("Fetch {url}?", url = url),
-        crate::ToolCall::WebSearch { query } => {
-            t!("Search the web for \"{query}\"?", query = query)
-        }
-        crate::ToolCall::Mcp { server, tool, .. } => {
-            t!("Use {server}: {tool}?", server = server, tool = tool)
-        }
-        _ => t!("Use {tool}?", tool = tool_name),
-    }
-    .to_string();
-    UserInputQuestion {
-        id: uuid::Uuid::new_v4().to_string(),
-        header: PERMISSION_HEADER.into(),
-        question,
-        options: vec![PERMISSION_ALLOW.into(), PERMISSION_DENY.into()],
-        multi_select: false,
-        prefill: None,
-        multiline: false,
-        accepts_typed_answer: false,
-    }
+    crate::tool_permission_prompt(tool_name, &normalize::decode_tool_use(tool_name, input))
 }
 
 fn resolve_claude_executable() -> Option<PathBuf> {
@@ -735,7 +707,7 @@ impl ClaudeHarness {
         );
         stdin_tx.send(StdinMsg::Line(first)).ok();
 
-        let (event_tx, event_rx) = mpsc::channel::<Result<AgentEvent, HarnessError>>(256);
+        let (event_tx, events) = crate::event_stream();
         for message in drop_problem.into_iter().chain(image_problems) {
             if event_tx.try_send(Ok(AgentEvent::Error { message })).is_err() {
                 log::debug!("claude run consumer gone before an image problem was reported");
@@ -756,10 +728,7 @@ impl ClaudeHarness {
             stderr_tail,
         }));
 
-        Ok(futures::stream::unfold(event_rx, |mut rx| async move {
-            rx.recv().await.map(|ev| (ev, rx))
-        })
-        .boxed())
+        Ok(events)
     }
 }
 
@@ -768,33 +737,7 @@ enum StdinMsg {
     Close,
 }
 
-// The API rejects larger inline images.
-const MAX_INLINE_IMAGE_BYTES: usize = 5 * 1024 * 1024;
-
-fn image_media_type(path: &std::path::Path, bytes: &[u8]) -> Option<&'static str> {
-    let by_extension = match path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("png") => Some("image/png"),
-        Some("jpg" | "jpeg") => Some("image/jpeg"),
-        Some("gif") => Some("image/gif"),
-        Some("webp") => Some("image/webp"),
-        _ => None,
-    };
-    let by_content = match bytes {
-        [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
-        [0xFF, 0xD8, 0xFF, ..] => Some("image/jpeg"),
-        [b'G', b'I', b'F', b'8', ..] => Some("image/gif"),
-        [b'R', b'I', b'F', b'F', _, _, _, _, rest @ ..] if rest.starts_with(b"WEBP") => {
-            Some("image/webp")
-        }
-        _ => None,
-    };
-    by_content.or(by_extension)
-}
+use crate::{image_media_type, read_inline_image};
 
 async fn load_image_blocks(paths: &[String]) -> (Vec<wire::ImageBlock>, Vec<String>) {
     use base64::Engine as _;
@@ -805,8 +748,18 @@ async fn load_image_blocks(paths: &[String]) -> (Vec<wire::ImageBlock>, Vec<Stri
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.clone());
-        let bytes = match tokio::fs::read(path).await {
-            Ok(bytes) => bytes,
+        let bytes = match read_inline_image(path).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                problems.push(
+                    t!(
+                        "{name} wasn't sent: Claude only accepts images up to 5 MB.",
+                        name = name
+                    )
+                    .to_string(),
+                );
+                continue;
+            }
             Err(error) => {
                 problems.push(
                     t!("{name} wasn't sent: {error}", name = name, error = error).to_string(),
@@ -814,16 +767,6 @@ async fn load_image_blocks(paths: &[String]) -> (Vec<wire::ImageBlock>, Vec<Stri
                 continue;
             }
         };
-        if bytes.len().div_ceil(3) * 4 > MAX_INLINE_IMAGE_BYTES {
-            problems.push(
-                t!(
-                    "{name} wasn't sent: Claude only accepts images up to 5 MB.",
-                    name = name
-                )
-                .to_string(),
-            );
-            continue;
-        }
         let Some(media_type) = image_media_type(std::path::Path::new(path), &bytes) else {
             problems.push(
                 t!(
@@ -873,7 +816,7 @@ struct Session {
     child: Child,
     stdout_lines: tokio::io::Lines<BufReader<crate::process::ChildStdout>>,
     stdin_tx: mpsc::UnboundedSender<StdinMsg>,
-    event_tx: mpsc::Sender<Result<AgentEvent, HarnessError>>,
+    event_tx: crate::EventSender,
     controls: RunControls,
     reasoning: Option<ReasoningLevel>,
     interrupt_grace: Duration,
@@ -1134,11 +1077,7 @@ async fn run_session(session: Session) {
     }
 }
 
-type RequestInputFn = Box<
-    dyn Fn(Vec<UserInputQuestion>) -> tokio::sync::oneshot::Receiver<Vec<UserInputAnswer>>
-        + Send
-        + Sync,
->;
+use crate::RequestInputFn;
 
 const SET_MODE_REQUEST_PREFIX: &str = "wu-set-mode-";
 
@@ -1211,13 +1150,7 @@ fn handle_control_request(
             let answers = (request_input)(vec![question.clone()])
                 .await
                 .unwrap_or_default();
-            let accept = answers.iter().any(|answer| {
-                answer.question_id == question.id
-                    && answer
-                        .labels
-                        .iter()
-                        .any(|label| label.eq_ignore_ascii_case(PERMISSION_ALLOW))
-            });
+            let accept = crate::permission_granted(&question.id, &answers);
             let response = if accept {
                 allow_response(req.request.input)
             } else {

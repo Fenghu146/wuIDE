@@ -13,26 +13,34 @@
 # red. The pull-request workflow runs it the same way: both non-zero exits are
 # reported but never fail the job.
 #
-# `typescript` comes from the npx cache and `@types/node` from the checkout's own
-# `crates/wu/resources/agents/node_modules`, which TypeScript reaches by walking
-# up from `tsconfig.json`. Nothing is installed into the repository, because that
-# tree is copied into the installer verbatim.
+# Both tools live in the npx cache, with @types/node pinned to the version in
+# the agent runtime lockfile. A fresh checkout can typecheck without downloading
+# bundled runtimes or writing development dependencies into the installer tree.
 set -euo pipefail
 
 TYPESCRIPT_VERSION=7.0.2
 
-if ! command -v npx >/dev/null 2>&1; then
-    echo "npx is not on PATH, so typescript cannot be fetched" >&2
+if ! command -v node >/dev/null 2>&1 || ! command -v npx >/dev/null 2>&1; then
+    echo "node or npx is not on PATH, so typecheck dependencies cannot be fetched" >&2
     exit 2
 fi
 
 cd "$(dirname "$0")/../crates/wu/resources/agents/mcp/wu-repo-map"
+NODE_TYPES_VERSION=$(node -p 'require("../../package-lock.json").packages["node_modules/@types/node"].version') || exit 2
 
 # tsc exits non-zero both for type errors and for an npx that could not download
 # the compiler; only the former prints diagnostics, so the output decides which
 # one happened.
 status=0
-output=$(npx --yes -p "typescript@${TYPESCRIPT_VERSION}" tsc -p tsconfig.json 2>&1) || status=$?
+output=$(npx --yes -p "typescript@${TYPESCRIPT_VERSION}" -p "@types/node@${NODE_TYPES_VERSION}" bash -c '
+    tsc_path=$(command -v tsc) || exit 2
+    type_roots="$(dirname "$tsc_path")/../@types"
+    if [[ ! -d "$type_roots/node" ]]; then
+        echo "Pinned @types/node was not found beside the cached compiler" >&2
+        exit 2
+    fi
+    exec tsc -p tsconfig.json --typeRoots "$type_roots"
+' 2>&1) || status=$?
 
 if ((status == 0)); then
     exit 0

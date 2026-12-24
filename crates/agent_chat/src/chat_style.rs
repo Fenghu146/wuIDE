@@ -1,3 +1,4 @@
+use crate::AgentKind;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, ClickEvent, CursorStyle, ElementId, Hsla,
     IntoElement, ParentElement, Pixels, Rems, RenderOnce, Styled, Window, div, hsla, px, rems,
@@ -6,7 +7,7 @@ use gpui::{
 use i18n::{n, t};
 use std::time::Duration;
 use theme::ActiveTheme as _;
-use ui::{Clickable, IconName, IconSize, Toggleable, Tooltip, prelude::*};
+use ui::{Clickable, Icon, IconName, IconSize, Toggleable, Tooltip, prelude::*};
 
 pub(crate) fn ui(pixels_at_default: f32) -> Rems {
     rems(pixels_at_default / 16.0)
@@ -82,6 +83,51 @@ pub(crate) fn icon(name: IconName, size: Pixels, color: Hsla) -> gpui::Svg {
         .flex_none()
         .size(size)
         .text_color(color)
+}
+
+pub(crate) fn glyph(name: IconName, size: f32, color: Hsla) -> gpui::Svg {
+    icon(name, px(size), color)
+}
+
+pub(crate) fn agent_icon_name(kind: AgentKind) -> IconName {
+    match kind {
+        AgentKind::Claude => IconName::AgentClaude,
+        AgentKind::Codex => IconName::AgentCodex,
+        AgentKind::Opencode => IconName::AgentOpencode,
+        AgentKind::DeepSeek => IconName::AgentDeepseek,
+        AgentKind::Pi => IconName::AgentPi,
+    }
+}
+
+pub(crate) fn agent_tint(kind: AgentKind) -> Option<Hsla> {
+    match kind {
+        AgentKind::Claude => Some(rgb(0xD97757).into()),
+        AgentKind::Codex | AgentKind::Opencode | AgentKind::DeepSeek | AgentKind::Pi => None,
+    }
+}
+
+pub(crate) fn agent_icon_color(kind: AgentKind) -> Color {
+    agent_tint(kind).map_or(Color::Default, Color::Custom)
+}
+
+pub(crate) fn agent_icon(kind: AgentKind) -> Icon {
+    Icon::new(agent_icon_name(kind)).color(agent_icon_color(kind))
+}
+
+pub(crate) fn agent_glyph(kind: AgentKind, size: f32, untinted: Hsla) -> gpui::Svg {
+    glyph(
+        agent_icon_name(kind),
+        size,
+        agent_tint(kind).unwrap_or(untinted),
+    )
+}
+
+pub(crate) fn bookmark_icon(saved: bool) -> IconName {
+    if saved {
+        IconName::AgentBookmarkFilled
+    } else {
+        IconName::AgentBookmark
+    }
 }
 
 pub(crate) fn icon_size_px(pixels: f32, window: &Window) -> IconSize {
@@ -380,6 +426,54 @@ pub(crate) fn format_elapsed(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_and_bookmark_icons_are_distinct_and_visible_at_chat_sizes() {
+        for size in [11, 13, 14, 16] {
+            let mut masks = Vec::new();
+            for name in AgentKind::ALL
+                .map(agent_icon_name)
+                .into_iter()
+                .chain([bookmark_icon(false), bookmark_icon(true)])
+            {
+                let path = name.path();
+                let svg = gpui::AssetSource::load(&assets::Assets, &path)
+                    .expect("assets are readable")
+                    .expect("chat icon is bundled");
+                let tree = usvg::Tree::from_data(&svg, &usvg::Options::default())
+                    .expect("chat SVG parses");
+                let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size).expect("pixmap");
+                let width = size as f32;
+                let scale = resvg::tiny_skia::Transform::from_scale(
+                    width / tree.size().width(),
+                    width / tree.size().height(),
+                );
+                resvg::render(&tree, scale, &mut pixmap.as_mut());
+                let mask = pixmap
+                    .pixels()
+                    .iter()
+                    .map(|pixel| pixel.alpha())
+                    .collect::<Vec<_>>();
+                let painted = mask.iter().filter(|&&alpha| alpha > 0).count();
+                assert!(
+                    painted > mask.len() / 10 && painted < mask.len(),
+                    "{name:?} paints {painted} pixels at {size}px"
+                );
+                if name == IconName::AgentDeepseek && size == 16 {
+                    assert!((40..200).contains(&painted), "DeepSeek cut-out is obscured");
+                }
+                assert!(
+                    !masks.contains(&mask),
+                    "{name:?} shares a raster mark at {size}px"
+                );
+                masks.push(mask);
+            }
+        }
+        assert_eq!(
+            &*agent_icon_name(AgentKind::DeepSeek).path(),
+            "icons/agent_deepseek.svg"
+        );
+    }
 
     #[test]
     fn elapsed_uses_two_units() {
