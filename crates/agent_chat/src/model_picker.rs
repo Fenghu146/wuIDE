@@ -1,7 +1,7 @@
 use crate::{
     AgentChatSettings, AgentKind,
     agent_chat_settings::AgentChatModelPickerLayout,
-    chat_style::{accent, hairline, ink, mix, popover_card, selected_row, ui},
+    chat_style::{MENU_ITEM_RADIUS, accent, agent_glyph, glyph, hairline, ink, mix, popover_card, selected_row, ui},
     session::{AgentSession, AgentStore, ChatListPrefs, RunSettings},
 };
 use agent_harness::{Model, ModelOption, PermissionMode, ReasoningLevel, view};
@@ -12,20 +12,18 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render,
     SharedString, Stateful, Styled, Subscription, Svg, TextStyleRefinement,
     Transformation, Window, canvas, div, hsla, linear_color_stop, linear_gradient, point, px,
-    radians, relative, rgb, size, svg,
+    radians, relative, size,
 };
 use i18n::t;
 use settings::Settings as _;
 use std::{cell::Cell, rc::Rc};
 use theme::ActiveTheme as _;
-use ui::{Icon, IconName, Tooltip, prelude::*};
+use ui::{IconName, Tooltip, prelude::*};
 
 const COMPACT_WIDTH: f32 = 256.;
 const FULL_WIDTH: f32 = 304.;
-const CARD_RADIUS: f32 = 12.;
 const CARD_INSET: f32 = 4.;
 const MENU_GAP: f32 = 2.;
-const MENU_ITEM_RADIUS: f32 = CARD_RADIUS - 1. - CARD_INSET;
 const COMPACT_ROW_HEIGHT: f32 = 32.;
 const COMPACT_LIST_ROWS: f32 = 7.;
 const LIST_HEADER_HEIGHT: f32 = 40.;
@@ -52,53 +50,7 @@ const FULL_CHROME_HEIGHT: f32 = 82.;
 const FULL_LIST_HEIGHT: f32 = 216.;
 const FULL_TRAY_MAX_HEIGHT: f32 = 236.;
 const SKELETON_WIDTHS: [f32; 4] = [0.42, 0.58, 0.48, 0.66];
-const CLAUDE_BRAND: u32 = 0xD97757;
 const EFFORT_OPTION_IDS: [&str; 3] = ["effort", "reasoning", "reasoning_effort"];
-
-pub(crate) fn agent_icon(kind: AgentKind) -> Icon {
-    match kind {
-        AgentKind::Claude => {
-            Icon::new(IconName::AgentClaude).color(Color::Custom(rgb(CLAUDE_BRAND).into()))
-        }
-        AgentKind::Codex => Icon::new(IconName::AgentCodex),
-        AgentKind::Opencode => Icon::new(IconName::AgentOpencode),
-        AgentKind::DeepSeek => Icon::new(IconName::AgentDeepseek),
-        AgentKind::Pi => Icon::new(IconName::AgentPi),
-    }
-}
-
-fn agent_icon_name(kind: AgentKind) -> IconName {
-    match kind {
-        AgentKind::Claude => IconName::AgentClaude,
-        AgentKind::Codex => IconName::AgentCodex,
-        AgentKind::Opencode => IconName::AgentOpencode,
-        AgentKind::DeepSeek => IconName::AgentDeepseek,
-        AgentKind::Pi => IconName::AgentPi,
-    }
-}
-
-fn brand_tint(kind: AgentKind) -> Option<Hsla> {
-    match kind {
-        AgentKind::Claude => Some(rgb(CLAUDE_BRAND).into()),
-        AgentKind::Codex | AgentKind::Opencode | AgentKind::DeepSeek | AgentKind::Pi => None,
-    }
-}
-
-fn glyph(name: IconName, size: f32, color: Hsla) -> Svg {
-    svg()
-        .path(name.path())
-        .size(px(size))
-        .flex_none()
-        .text_color(color)
-}
-
-fn brand_glyph(kind: AgentKind, size: f32, untinted: Hsla) -> Svg {
-    glyph(
-        agent_icon_name(kind),
-        size,
-        brand_tint(kind).unwrap_or(untinted),
-    )
-}
 
 fn back_glyph(size: f32, color: Hsla) -> Svg {
     glyph(IconName::AgentArrowRight, size, color)
@@ -812,7 +764,7 @@ impl ModelPicker {
             .items_center()
             .justify_center()
             .tooltip(Tooltip::text(kind.label()))
-            .child(brand_glyph(kind, 16., colors.text_muted));
+            .child(agent_glyph(kind, 16., colors.text_muted));
 
         let title_group = "picker-title";
         let title = div()
@@ -1265,7 +1217,7 @@ impl ModelPicker {
                 }
             })
             .when_some(tooltip, |this, tooltip| this.tooltip(Tooltip::text(tooltip)))
-            .child(brand_glyph(kind, 14., colors.text_muted))
+            .child(agent_glyph(kind, 14., colors.text_muted))
             .child(
                 div()
                     .flex_1()
@@ -1330,7 +1282,7 @@ impl ModelPicker {
                 .child(
                     h_flex()
                         .gap(px(6.))
-                        .child(brand_glyph(kind, 11., colors.text_muted))
+                        .child(agent_glyph(kind, 11., colors.text_muted))
                         .child(
                             div()
                                 .flex_none()
@@ -1513,7 +1465,7 @@ impl ModelPicker {
             .child(self.render_tab(
                 "picker-tab-agent",
                 ModelTab::Agent,
-                brand_glyph(kind, 16., viewed_color(!favorites_only)),
+                agent_glyph(kind, 16., viewed_color(!favorites_only)),
                 cx,
             ));
         let search_row = h_flex()
@@ -1763,39 +1715,5 @@ mod tests {
         assert_eq!(full_tray_height(2, false), 71.);
         assert_eq!(full_tray_height(1, true), 32. + 24. + 36. + 2. + 7.);
         assert_eq!(full_tray_height(12, true), FULL_TRAY_MAX_HEIGHT);
-    }
-
-    #[test]
-    fn every_agent_has_its_own_packaged_harness_icon() {
-        for (index, kind) in AgentKind::ALL.iter().enumerate() {
-            for other in &AgentKind::ALL[index + 1..] {
-                assert_ne!(
-                    agent_icon_name(*kind),
-                    agent_icon_name(*other),
-                    "{kind:?} and {other:?} share a harness icon"
-                );
-            }
-        }
-
-        let path = agent_icon_name(AgentKind::DeepSeek).path();
-        assert_eq!(&*path, "icons/agent_deepseek.svg");
-        let svg = gpui::AssetSource::load(&assets::Assets, &path)
-            .expect("assets are readable")
-            .expect("the DeepSeek icon is bundled");
-
-        let tree = usvg::Tree::from_data(&svg, &usvg::Options::default())
-            .expect("the DeepSeek icon parses");
-        let mut pixmap = resvg::tiny_skia::Pixmap::new(16, 16).expect("pixmap");
-        let scale = resvg::tiny_skia::Transform::from_scale(16. / 24., 16. / 24.);
-        resvg::render(&tree, scale, &mut pixmap.as_mut());
-        let painted = pixmap
-            .pixels()
-            .iter()
-            .filter(|pixel| pixel.alpha() > 0)
-            .count();
-        assert!(
-            (40..200).contains(&painted),
-            "the whale draws as a cut-out mark, found {painted} pixels"
-        );
     }
 }

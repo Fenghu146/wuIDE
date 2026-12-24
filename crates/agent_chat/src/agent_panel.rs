@@ -1,7 +1,10 @@
 use crate::{
     AgentChatSettings, AgentKind, ContinueSavedChat, NewClaudeChat, NewCodexChat, NewDeepSeekChat,
     NewOpencodeChat, NewPiChat, ToggleFocus,
-    chat_style::{accent, ink, selected_row, text_faint, ui, wash},
+    chat_style::{
+        MENU_ITEM_RADIUS, accent, agent_glyph, agent_icon_color, agent_icon_name, agent_tint,
+        bookmark_icon, glyph, ink, selected_row, text_faint, ui, wash,
+    },
     chat_view::ChatView,
     session::{
         AgentSession, AgentStore, ChatListPrefs, ChatOutcome, RunSettings, SessionSummary,
@@ -17,8 +20,8 @@ use gpui::{
     EventEmitter, FocusHandle, Focusable, FontWeight, GlobalElementId, Hsla, InspectorElementId,
     IntoElement, LayoutId, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
     ParentElement, Pixels, Point, PromptButton, PromptLevel, Render, RenderOnce, ScrollHandle,
-    SharedString, Styled, Subscription, Svg, TextStyleRefinement, Transformation, WeakEntity, Window,
-    anchored, deferred, div, list, percentage, point, px, rgb, svg,
+    SharedString, Styled, Subscription, TextStyleRefinement, Transformation, WeakEntity, Window,
+    anchored, deferred, div, list, percentage, point, px,
 };
 use i18n::{n, t, tc};
 use project::Project;
@@ -57,7 +60,6 @@ const COMPACT_TIME_WIDTH: f32 = 30.0;
 const LABEL_FADE_BAND: f32 = 20.0;
 const LIST_FADE_BAND: f32 = 24.0;
 const LIST_OVERDRAW: f32 = 1200.;
-const CLAUDE_BRAND: u32 = 0xD97757;
 const SPINNER_PERIOD: Duration = Duration::from_millis(750);
 const SPINNER_DIM: f32 = 0.1;
 const SPINNER_CELL: f32 = 2.0;
@@ -749,28 +751,31 @@ impl AgentPanel {
                         } else {
                             kind.label().into()
                         };
-                        menu.entry(
-                            label,
-                            Some(new_chat_action(kind)),
-                            move |window, cx| {
-                                workspace
-                                    .update(cx, |workspace, cx| {
-                                        new_chat(workspace, kind, window, cx)
-                                    })
-                                    .log_err();
-                            },
+                        menu.item(
+                            ContextMenuEntry::new(label)
+                                .icon(agent_icon_name(kind))
+                                .icon_color(agent_icon_color(kind))
+                                .action(new_chat_action(kind))
+                                .handler(move |window, cx| {
+                                    workspace
+                                        .update(cx, |workspace, cx| {
+                                            new_chat(workspace, kind, window, cx)
+                                        })
+                                        .log_err();
+                                }),
                         )
                     });
-                    menu.separator().entry(
-                        t!("Continue Saved Chat…"),
-                        Some(ContinueSavedChat.boxed_clone()),
-                        move |window, cx| {
-                            workspace
-                                .update(cx, |workspace, cx| {
-                                    crate::saved_chats::toggle(workspace, window, cx)
-                                })
-                                .log_err();
-                        },
+                    menu.separator().item(
+                        ContextMenuEntry::new(t!("Continue Saved Chat…"))
+                            .icon(IconName::AgentChatRoundLine)
+                            .action(ContinueSavedChat.boxed_clone())
+                            .handler(move |window, cx| {
+                                workspace
+                                    .update(cx, |workspace, cx| {
+                                        crate::saved_chats::toggle(workspace, window, cx)
+                                    })
+                                    .log_err();
+                            }),
                     )
                 }))
             })
@@ -917,7 +922,7 @@ impl AgentPanel {
                     .child(
                         HeaderButton::new(
                             "agent-panel-saved-messages",
-                            IconName::Bookmark,
+                            bookmark_icon(self.showing_saved),
                             if self.showing_saved {
                                 t!("Back to Chats")
                             } else {
@@ -940,7 +945,7 @@ impl AgentPanel {
                         .gap(px(SPACE_SM))
                         .px(px(10.))
                         .py(px(6.))
-                        .rounded(px(7.))
+                        .rounded(px(MENU_ITEM_RADIUS))
                         .bg(ink(0.04, cx))
                         .text_size(ui(13.))
                         .child(glyph(IconName::AgentMagnifer, 16., colors.text_muted))
@@ -966,7 +971,7 @@ impl AgentPanel {
                 .h(px(32.))
                 .gap(px(SPACE_SM))
                 .px(px(10.))
-                .rounded(px(7.))
+                .rounded(px(MENU_ITEM_RADIUS))
                 .border_1()
                 .border_color(ink(0.06, cx))
                 .bg(ink(0.04, cx))
@@ -979,11 +984,7 @@ impl AgentPanel {
                         .update(cx, |workspace, cx| new_chat(workspace, kind, window, cx))
                         .log_err();
                 })
-                .child(glyph(
-                    agent_logo(kind),
-                    16.,
-                    agent_tint(kind).unwrap_or(text),
-                ))
+                .child(agent_glyph(kind, 16., text))
                 .child(if only_one {
                     t!("New {agent} chat", agent = kind.label())
                 } else {
@@ -1222,7 +1223,7 @@ impl AgentPanel {
                 .child(time_ago.clone())
                 .into_any_element(),
         };
-        let harness_icon = agent_logo(session.kind);
+        let harness_icon = agent_icon_name(session.kind);
         let harness_tint = agent_tint(session.kind);
         let title_content = match renaming {
             Some(field) => self.rename_field(&field.editor, cx),
@@ -1839,31 +1840,6 @@ fn disclosure_chevron(open: bool, color: Hsla) -> impl IntoElement {
             percentage(if open { 0.25 } else { 0. }),
         )),
     )
-}
-
-fn agent_logo(kind: AgentKind) -> IconName {
-    match kind {
-        AgentKind::Claude => IconName::AgentClaude,
-        AgentKind::Codex => IconName::AgentCodex,
-        AgentKind::Opencode => IconName::AgentOpencode,
-        AgentKind::DeepSeek => IconName::AgentDeepseek,
-        AgentKind::Pi => IconName::AgentPi,
-    }
-}
-
-fn agent_tint(kind: AgentKind) -> Option<Hsla> {
-    match kind {
-        AgentKind::Claude => Some(rgb(CLAUDE_BRAND).into()),
-        AgentKind::Codex | AgentKind::Opencode | AgentKind::DeepSeek | AgentKind::Pi => None,
-    }
-}
-
-pub(crate) fn glyph(icon: IconName, size: f32, color: Hsla) -> Svg {
-    svg()
-        .path(icon.path())
-        .size(px(size))
-        .flex_none()
-        .text_color(color)
 }
 
 fn row_height(compact: bool, shows_branch: bool) -> f32 {

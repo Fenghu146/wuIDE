@@ -27,9 +27,9 @@ use crate::{
     AgentChatSettings, AgentKind, MoveChatToPanel, MoveChatToTab, RenameChat, Send, Stop,
     SubmitAnswer,
     chat_style::{
-        Chip, accent, flavour_seed, hairline, ink, page, text_faint, ui, wash,
+        Chip, accent, agent_icon, flavour_seed, hairline, ink, page, text_faint, ui, wash,
     },
-    model_picker::{ModelPicker, Selection, agent_icon},
+    model_picker::{ModelPicker, Selection},
     session::{
         AgentSession, AgentStore, CompareColumn, CompactionContext, Entry, PendingQuestion, Prompt,
         ToolEntry, ToolStatus,
