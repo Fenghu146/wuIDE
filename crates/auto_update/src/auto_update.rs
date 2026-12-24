@@ -36,7 +36,9 @@ use workspace::Workspace;
 
 mod update_manifest;
 
-use update_manifest::{SignedUpdateManifest, UPDATE_MANIFEST_ASSET_NAME, verify_manifest};
+use update_manifest::{
+    SignedUpdateManifest, UPDATE_MANIFEST_ASSET_NAME, signature_required, verify_manifest,
+};
 
 const SHOULD_SHOW_UPDATE_NOTIFICATION_KEY: &str = "auto-updater-should-show-updated-notification";
 /// The version the user chose to skip. It stays quiet until a higher one ships.
@@ -841,7 +843,15 @@ impl AutoUpdater {
 
         let client = this.read_with(cx, |this, _| this.client.http_client());
 
-        if smol::fs::metadata(&version_path).await.is_err() {
+        let mut needs_download = smol::fs::metadata(&version_path).await.is_err();
+        if !needs_download
+            && let Some(digest) = release.digest.as_deref()
+            && let Err(error) = verify_cached_remote_server(&version_path, digest).await
+        {
+            log::warn!("Cached remote server archive failed verification: {error:#}");
+            needs_download = true;
+        }
+        if needs_download {
             log::info!(
                 "downloading wu-remote-server {os} {arch} version {}",
                 release.version
@@ -870,6 +880,12 @@ impl AutoUpdater {
         arch: &str,
         cx: &mut AsyncApp,
     ) -> Result<Option<String>> {
+        // The SSH direct-download path only accepts a URL, not an expected
+        // digest. Trust-root builds must download locally, verify the signed
+        // digest, and transfer those exact bytes over SSH.
+        if signature_required() {
+            return Ok(None);
+        }
         let this = cx.update(|cx| {
             cx.default_global::<GlobalAutoUpdate>()
                 .0
@@ -981,12 +997,10 @@ impl AutoUpdater {
         let mut searched = Vec::new();
         for release in releases {
             searched.push(release.tag_name.clone());
-            match Self::verified_release_asset(release, asset, os, arch, http_client).await {
-                Ok(release_asset) => return Ok(release_asset),
-                Err(error) => log::warn!(
-                    "The release {} has no usable {asset} asset: {error:#}",
-                    release.tag_name,
-                ),
+            if release.assets.iter().any(|entry| entry.name == asset_name) {
+                // Falling back after an authentication failure would silently
+                // downgrade trust. Only an absent asset allows another candidate.
+                return Self::verified_release_asset(release, asset, os, arch, http_client).await;
             }
         }
 
@@ -1005,16 +1019,16 @@ impl AutoUpdater {
         version: Option<Version>,
         cx: &mut AsyncApp,
     ) -> Result<GitHubRelease> {
-        let url = match version {
+        match version {
             Some(mut version) => {
                 version.pre = semver::Prerelease::EMPTY;
                 version.build = semver::BuildMetadata::EMPTY;
-                format!("{GITHUB_RELEASES_API_URL}/tags/v{version}")
+                Self::fetch_release_by_tag(this, &format!("v{version}"), cx).await
             }
-            None => format!("{GITHUB_RELEASES_API_URL}/latest"),
-        };
-
-        Self::fetch_release_at_url(this, url, cx).await
+            None => {
+                Self::fetch_release_at_url(this, format!("{GITHUB_RELEASES_API_URL}/latest"), cx).await
+            }
+        }
     }
 
     async fn fetch_release_by_tag(
@@ -1022,7 +1036,15 @@ impl AutoUpdater {
         tag: &str,
         cx: &mut AsyncApp,
     ) -> Result<GitHubRelease> {
-        Self::fetch_release_at_url(this, format!("{GITHUB_RELEASES_API_URL}/tags/{tag}"), cx).await
+        let release =
+            Self::fetch_release_at_url(this, format!("{GITHUB_RELEASES_API_URL}/tags/{tag}"), cx)
+                .await?;
+        anyhow::ensure!(
+            release.tag_name == tag,
+            "release tag {} does not match requested tag {tag}",
+            release.tag_name
+        );
+        Ok(release)
     }
 
     async fn fetch_release_at_url(
@@ -1091,6 +1113,25 @@ impl AutoUpdater {
         arch: &str,
         http_client: &HttpClientWithUrl,
     ) -> Result<ReleaseAsset> {
+        Self::verified_release_asset_with_policy(
+            release,
+            asset,
+            os,
+            arch,
+            http_client,
+            signature_required(),
+        )
+        .await
+    }
+
+    async fn verified_release_asset_with_policy(
+        release: &GitHubRelease,
+        asset: &str,
+        os: &str,
+        arch: &str,
+        http_client: &HttpClientWithUrl,
+        require_signature: bool,
+    ) -> Result<ReleaseAsset> {
         let asset_name = github_asset_name(asset, os, arch)?;
         let mut result = Self::release_asset(release, asset, os, arch)?;
 
@@ -1099,6 +1140,11 @@ impl AutoUpdater {
             .iter()
             .find(|release_asset| release_asset.name == UPDATE_MANIFEST_ASSET_NAME)
         else {
+            anyhow::ensure!(
+                !require_signature,
+                "release {} has no signed update manifest; refusing unauthenticated download",
+                release.tag_name
+            );
             log::warn!(
                 "release {} has no signed update manifest; publisher identity is not proven",
                 release.tag_name
@@ -1443,6 +1489,20 @@ impl AutoUpdater {
             Ok(false)
         })
     }
+}
+
+async fn verify_cached_remote_server(path: &Path, digest: &str) -> Result<()> {
+    let mut file = File::open(path).await?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let bytes_read = file.read(&mut buffer).await?;
+        if bytes_read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..bytes_read]);
+    }
+    verify_digest(hasher, Some(digest), &path.display().to_string())
 }
 
 async fn download_remote_server_binary(
@@ -2348,6 +2408,94 @@ mod tests {
         if let Err(error) = result {
             panic!("untrusted manifest test failed: {error:#}");
         }
+    }
+
+    #[gpui::test]
+    async fn test_strict_release_policy_rejects_unsigned_ide_and_remote_assets(
+        cx: &mut TestAppContext,
+    ) {
+        cx.background_executor.allow_parking();
+        let result: Result<()> = async {
+            let http_client = FakeHttpClient::create(|_request| async move {
+                anyhow::bail!("no asset should be requested without a signed manifest")
+            });
+            for asset in ["zed", "wu-remote-server"] {
+                let asset_name = github_asset_name(asset, OS, ARCH)?;
+                let mut release = release_with_manifest(&asset_name)?;
+                release
+                    .assets
+                    .retain(|asset| asset.name != UPDATE_MANIFEST_ASSET_NAME);
+                let error = AutoUpdater::verified_release_asset_with_policy(
+                    &release,
+                    asset,
+                    OS,
+                    ARCH,
+                    http_client.as_ref(),
+                    true,
+                )
+                .await
+                .expect_err("strict policy must reject unsigned releases");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("refusing unauthenticated download")
+                );
+            }
+            Ok(())
+        }
+        .await;
+        result.expect("strict release policy");
+    }
+
+    #[gpui::test]
+    async fn test_remote_server_rejects_invalid_manifest_instead_of_falling_back(
+        cx: &mut TestAppContext,
+    ) {
+        cx.background_executor.allow_parking();
+        let result: Result<()> = async {
+            let asset_name = github_asset_name("wu-remote-server", "linux", "x86_64")?;
+            let mut invalid = release_with_manifest(&asset_name)?;
+            invalid.tag_name = "remote-server-v1.2.3".to_string();
+            let legacy = release_with_remote_server_asset("v1.2.3", true)?;
+            let http_client = FakeHttpClient::create(|_request| async move {
+                Ok(Response::builder().status(200).body("{}".into())?)
+            });
+            assert!(
+                AutoUpdater::find_release_asset(
+                    &[invalid, legacy],
+                    "wu-remote-server",
+                    "linux",
+                    "x86_64",
+                    http_client.as_ref(),
+                )
+                .await
+                .is_err()
+            );
+            Ok(())
+        }
+        .await;
+        result.expect("remote release downgrade protection");
+    }
+
+    #[gpui::test]
+    async fn test_cached_remote_server_digest_detects_tampering(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+        let result: Result<()> = async {
+            let directory = tempdir()?;
+            let archive = directory.path().join("remote.gz");
+            let digest = format!("{:x}", Sha256::digest(b"original"));
+            std::fs::write(&archive, b"original")?;
+            verify_cached_remote_server(&archive, &digest).await?;
+            std::fs::write(&archive, b"changed")?;
+            assert!(
+                verify_cached_remote_server(&archive, &digest)
+                    .await
+                    .is_err()
+            );
+            Ok(())
+        }
+        .await;
+        result.expect("cached remote server digest");
     }
 
     #[test]

@@ -133,6 +133,6 @@ remote server release：
 
 - **客户端回退逻辑**：`get_release_asset` 先查新 release、失败再回落旧 release。两边都拿不到时错误信息和以前一样（找不到资产）。回滚只需把 workflow 里的改动撤掉，客户端的回落分支会自然接住旧布局。
 - **remote server 的下载路径**：SSH 走远端直接下载 URL，WSL 走本地下载再上传，两条都经过同一个查找函数，所以改动对两条路径同时生效。
-- **发版顺序**：两个 release 是两个 job 并行发的。`make_latest: false` 保证 IDE release 始终是 latest，客户端的 IDE 自动更新（走 `/latest`）不受 remote server release 的发布时间影响。
+- **发版顺序**：remote server job 先创建 release，IDE job 依赖其成功。配置更新签名公钥时，两者均创建 draft，由维护者离线签名后按相同顺序人工发布（见 [签名发行流程](update-signing.md)）。`make_latest: false` 保证 remote server release 不会成为 IDE 更新的 latest。
 - **门禁**：`WU_SIZE_BUDGET_MODE=advisory` 时判定脚本永远返回 0，最坏情况是 run log 里多几行 warning。
 - **回滚方式**：这个 PR 整体 revert 即可；`Cargo.toml` 的 `strip = "none"` 单独 revert 也不影响任何发布产物（发布产物的 strip 一直在脚本里）。

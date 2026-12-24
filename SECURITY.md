@@ -48,10 +48,11 @@ documentation understates the risk, but they are not surprises:
 
 - **Releases are not code-signed.** macOS and Windows will warn on first launch.
   See `docs/INSTALL.md`.
-- **Updates are integrity-checked, not authenticity-checked.** The updater
-  verifies the SHA-256 digest GitHub publishes for a release asset. That catches
-  corruption, not a compromised release. Anyone who can publish a release to
-  this repository can push code to every install.
+- **Current public releases are not authenticated by an offline signing key.**
+  Without an embedded update public key, GitHub's asset digest detects
+  corruption, not a compromised release publisher. Builds with a configured
+  trust root require an authentic signed manifest and verified asset digest;
+  see [the signing rollout](docs/update-signing.md).
 - **The repository must stay public** for the updater to work, since release
   metadata is fetched anonymously.
 - **Bundled agent runtimes are pinned by content, not by signature.** Their

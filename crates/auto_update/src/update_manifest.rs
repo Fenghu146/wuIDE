@@ -59,6 +59,11 @@ impl SignedUpdateManifest {
     }
 }
 
+/// Setting a build-time trust root commits this client to signed releases.
+pub fn signature_required() -> bool {
+    option_env!("WU_UPDATE_PUBLIC_KEY").is_some_and(|key| !key.is_empty())
+}
+
 pub fn trusted_public_key() -> Result<Vec<u8>> {
     let key_hex = TRUSTED_PUBLIC_KEY_HEX.context(
         "no update signing public key was embedded at build time; refusing to trust a manifest",

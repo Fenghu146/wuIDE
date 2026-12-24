@@ -18,13 +18,15 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
+  # Public key only. Private signing material must never reach CI.
+  WU_UPDATE_PUBLIC_KEY: ${{ vars.WU_UPDATE_PUBLIC_KEY }}
 jobs:
   check_version:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check that the tag matches the crate version
-        if: github.event_name == 'push'
+        if: startsWith(github.ref, 'refs/tags/')
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/wu/Cargo.toml | head -1)
           if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
@@ -32,8 +34,19 @@ jobs:
             exit 1
           fi
       - name: Check that the changelog has entries for this version
-        if: github.event_name == 'push'
+        if: startsWith(github.ref, 'refs/tags/')
         run: script/changelog-section "${GITHUB_REF_NAME#v}" >/dev/null
+      - name: Validate update signing configuration
+        run: |
+          if [ -n "$WU_UPDATE_PUBLIC_KEY" ] && ! [[ "$WU_UPDATE_PUBLIC_KEY" =~ ^[[:xdigit:]]{64}$ ]]; then
+            echo "WU_UPDATE_PUBLIC_KEY must contain a 32-byte Ed25519 public key in hex."
+            exit 1
+          fi
+          if [ -z "$WU_UPDATE_PUBLIC_KEY" ]; then
+            echo "::warning::No update trust root configured; releases remain unauthenticated."
+          fi
+      - name: Test release tooling
+        run: node --test script/check-size-budget.test.js script/sign-update-manifest.test.js
 
   # B2b: every bundle used to `cargo install cargo-about` itself (2-3.7 minutes)
   # before it could generate licenses.md. Compile it once per platform here and
@@ -53,7 +66,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust toolchain
         run: rustup show
       - name: Install cargo-about
@@ -88,7 +101,7 @@ jobs:
       # The `remote_server` job builds the server this bundle used to build.
       WU_SKIP_REMOTE_SERVER: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust toolchain
         run: rustup show
       # 实验装置（待验证后启用）：先在 macos-dmg.yml 里用 workflow_dispatch 跑一次
@@ -163,7 +176,7 @@ jobs:
       # The `remote_server` job builds the server this bundle used to build.
       WU_SKIP_REMOTE_SERVER: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # The release profile builds with `lto = "thin"` and `codegen-units = 1`,
       # which peaks far above the runner's memory: without this the bundling job
       # gets killed with exit code 143 or drops the runner connection entirely.
@@ -206,7 +219,7 @@ jobs:
       # The `remote_server` job builds the server this bundle used to build.
       WU_SKIP_REMOTE_SERVER: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust toolchain
         run: rustup show
       - name: Use the stable release channel
@@ -260,7 +273,7 @@ jobs:
     env:
       WU_REMOTE_SERVER_ONLY: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust toolchain
         run: rustup show
       - name: Install lld
@@ -312,7 +325,7 @@ jobs:
     #
     # The remote server release is published first, because a client of this
     # version downloads the remote server from the release of its own. The
-    # first step below turns a missing remote server release into a failed
+    # first step below turns a missing remote server release/draft into a failed
     # run instead of an IDE release whose remote server does not exist.
     if: always() && needs.bundle_mac.result == 'success' && needs.bundle_linux.result == 'success' && needs.bundle_windows.result == 'success' && needs.remote_server.result == 'success'
     runs-on: ubuntu-24.04
@@ -335,12 +348,12 @@ jobs:
       # from there. Publishing only one of the two leaves the other without a
       # partner, so the remote server release is published first and this job
       # fails when it is missing.
-      - name: Fail when the remote server release was not published
+      - name: Fail when the remote server release was not prepared
         if: needs.release_remote_server.result != 'success'
         run: |
-          echo "The remote server release was not published, so the IDE release is not published either."
+          echo "The remote server release or draft was not prepared, so the IDE release is not created either."
           exit 1
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Fetch tags for the changelog link
         run: git fetch --quiet --tags --force --depth=1 origin
       - uses: actions/download-artifact@v8
@@ -364,6 +377,10 @@ jobs:
           {
             cat .github/release/body.md
             echo
+            if [ -z "$WU_UPDATE_PUBLIC_KEY" ]; then
+              echo "**Update trust:** This release has no offline-signed update manifest."
+              echo
+            fi
             echo "## What's new"
             echo
             script/changelog-section "${GITHUB_REF_NAME#v}"
@@ -378,6 +395,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: WuIDE ${{ github.ref_name }}
+          # A configured trust root requires offline signing before publication.
+          draft: ${{ env.WU_UPDATE_PUBLIC_KEY != '' }}
           body_path: release-body.md
           files: artifacts/**
 
@@ -401,7 +420,7 @@ jobs:
       # See the release job above for what this mode means.
       WU_SIZE_BUDGET_MODE: advisory
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           path: artifacts-remote-server
@@ -417,6 +436,10 @@ jobs:
           {
             cat .github/release/remote-server-body.md
             echo
+            if [ -z "$WU_UPDATE_PUBLIC_KEY" ]; then
+              echo "**Update trust:** This release has no offline-signed update manifest."
+              echo
+            fi
             echo "This release belongs to the IDE release \`WuIDE ${GITHUB_REF_NAME}\`, which carries the editor itself."
           } > remote-server-body.md
       - name: Create the remote server release
@@ -424,6 +447,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: WuIDE Remote Server ${{ github.ref_name }}
+          draft: ${{ env.WU_UPDATE_PUBLIC_KEY != '' }}
+          target_commitish: ${{ github.sha }}
           # The tag does not start with a "v", so publishing it does not start
           # another run of this workflow, which triggers on "v*" tags.
           tag_name: remote-server-${{ github.ref_name }}
