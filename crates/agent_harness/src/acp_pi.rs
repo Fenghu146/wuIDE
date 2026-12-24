@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::read_json;
 
@@ -24,6 +24,13 @@ pub(super) const PI_DEFAULT_MODEL: &str = "auto/deepseek-v4.1-flash";
 // Bump when the addendum text changes, so a file written by an older build is
 // recognizable. Pi reads it from the agent directory on every start.
 pub(super) const PI_ADDENDUM_VERSION: u32 = 7;
+
+const PI_CONFIG_FILES: [&str; 4] = [
+    "auth.json",
+    "models.json",
+    "models-store.json",
+    "settings.json",
+];
 
 const GIT_IDENTITY_VARIABLES: [&str; 4] = [
     "GIT_AUTHOR_NAME",
@@ -99,13 +106,8 @@ pub(super) fn prepare_pi_home(program: &Path, agent_root: &Path) -> Option<(Path
         log::warn!("failed to configure the Pi model provider: {error}");
     }
 
-    // Every write above created the file with the ambient umask.
-    for name in [
-        "settings.json",
-        "auth.json",
-        "models.json",
-        "models-store.json",
-    ] {
+    // Older builds may have left these config files with a broader umask.
+    for name in PI_CONFIG_FILES {
         let path = agent_dir.join(name);
         if path.is_file()
             && let Err(error) = restrict_to_owner(&path)
@@ -184,17 +186,18 @@ time it starts you.
 
 /// Writes Wu's addendum into the isolated Pi agent directory.
 ///
-/// This runs before every Pi launch and overwrites the file, so a launch never
-/// depends on leftovers. It never touches the user's own `AGENTS.md`, and a
-/// failure only costs the addendum - Pi still starts.
+/// Check before every launch, replacing stale content without rewriting an
+/// unchanged file. The user's own `AGENTS.md` is never touched.
 pub(super) fn write_pi_addendum(agent_dir: &Path) {
     let path = pi_addendum_path(agent_dir);
-    if let Err(error) = std::fs::write(&path, pi_addendum(PI_ADDENDUM_VERSION)) {
+    let contents = pi_addendum(PI_ADDENDUM_VERSION);
+    let result = if std::fs::read_to_string(&path).is_ok_and(|current| current == contents) {
+        restrict_to_owner(&path)
+    } else {
+        write_file_atomically(&path, contents.as_bytes())
+    };
+    if let Err(error) = result {
         log::error!("failed to write Pi addendum {path:?}: {error}");
-        return;
-    }
-    if let Err(error) = restrict_to_owner(&path) {
-        log::error!("failed to restrict permissions on {path:?}: {error}");
     }
 }
 
@@ -283,12 +286,8 @@ fn write_pi_mcp_config(agent_dir: &Path, agent_root: &Path, node: &Path) {
     if existing.as_deref() == Some(merged.as_str()) {
         return;
     }
-    if let Err(error) = std::fs::write(&path, merged) {
+    if let Err(error) = write_file_atomically(&path, merged.as_bytes()) {
         log::error!("failed to write Pi MCP config {path:?}: {error}");
-        return;
-    }
-    if let Err(error) = restrict_to_owner(&path) {
-        log::error!("failed to restrict permissions on {path:?}: {error}");
     }
 }
 
@@ -469,8 +468,7 @@ fn write_mirror_record(path: &Path, record: &MirrorRecord) -> std::io::Result<()
     if record.adopted {
         text.push_str("adopted true\n");
     }
-    std::fs::write(path, text)?;
-    restrict_to_owner(path)
+    write_file_atomically(path, text.as_bytes())
 }
 
 /// Stage the new contents next to `path` and rename them into place, so a write
@@ -500,8 +498,8 @@ pub(super) fn write_file_atomically_with(
             .write(true)
             .create_new(true)
             .open(&temporary)?;
-        write(&mut file)?;
         restrict_to_owner(&temporary)?;
+        write(&mut file)?;
         std::fs::rename(&temporary, path)
     })();
     if result.is_err()
@@ -596,18 +594,21 @@ fn mirror_bytes(source_bytes: &[u8], source: &Path, copy: &Path, label: &str) {
             None => {}
         }
     }
-    if let Err(error) = write_file_atomically(copy, source_bytes) {
+    if let Err(error) = write_mirrored_file(copy, source_bytes, source_digest) {
         log::warn!("failed to mirror the {label} to {copy:?}: {error}");
-        return;
     }
-    let record = MirrorRecord {
-        source: source_digest,
-        copy: digest(source_bytes),
-        adopted: false,
-    };
-    if let Err(error) = write_mirror_record(&record_path, &record) {
-        log::warn!("failed to record the mirror of the {label}: {error}");
-    }
+}
+
+fn write_mirrored_file(copy: &Path, bytes: &[u8], source_digest: String) -> std::io::Result<()> {
+    write_file_atomically(copy, bytes)?;
+    write_mirror_record(
+        &mirror_record_path(copy),
+        &MirrorRecord {
+            source: source_digest.clone(),
+            copy: source_digest,
+            adopted: false,
+        },
+    )
 }
 
 /// Say that a copy edited inside the sandbox is kept, and how to get the mirror
@@ -635,41 +636,47 @@ fn written_after(copy: &Path, source: &Path) -> bool {
     }
 }
 
-/// Import the global Pi config on the first launch, then leave the sandbox
-/// copies alone once they were changed there. The per-file ledger is what tells
-/// a sandbox edit from an unchanged mirror.
-pub(super) fn mirror_pi_config(source_agent: &Path, agent_dir: &Path) {
-    for name in ["auth.json", "models.json", "models-store.json"] {
-        let source = source_agent.join(name);
-        if source.is_file() {
-            mirror_file(&source, &agent_dir.join(name), name);
+/// The settings copy drops globally installed packages and enabledModels;
+/// everything else is mirrored byte-for-byte. Explicit resync validates every
+/// source before replacing any sandbox file.
+fn read_pi_config(source: &Path, validate: bool) -> std::io::Result<Option<Vec<u8>>> {
+    let bytes = match std::fs::read(source) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let is_settings = source
+        .file_name()
+        .is_some_and(|name| name == "settings.json");
+    if is_settings || validate {
+        let value: Value = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+        if is_settings {
+            if !value.is_object() {
+                return Err(std::io::Error::other("Pi settings must be a JSON object"));
+            }
+            return serde_json::to_vec_pretty(&isolated_pi_settings(&value))
+                .map(Some)
+                .map_err(std::io::Error::other);
         }
     }
-    let settings_source = source_agent.join("settings.json");
-    let settings_copy = agent_dir.join("settings.json");
-    if settings_source.is_file() {
-        mirror_pi_settings(&settings_source, &settings_copy);
-    } else if !settings_copy.exists() {
-        write_empty_pi_settings(&settings_copy);
-    }
+    Ok(Some(bytes))
 }
 
-/// Mirror settings through the same ledger, comparing against what Wu actually
-/// writes: globally installed packages and `enabledModels` need `npm` at
-/// runtime and are dropped from the sandbox copy.
-fn mirror_pi_settings(source: &Path, copy: &Path) {
-    let Some(settings) = read_json(source) else {
-        return;
-    };
-    let Ok(text) = serde_json::to_string_pretty(&isolated_pi_settings(&settings)) else {
-        log::warn!("failed to serialize the mirrored Pi settings");
-        return;
-    };
-    mirror_bytes(text.as_bytes(), source, copy, "Pi settings");
+pub(super) fn mirror_pi_config(source_agent: &Path, agent_dir: &Path) {
+    for name in PI_CONFIG_FILES {
+        let source = source_agent.join(name);
+        let copy = agent_dir.join(name);
+        match read_pi_config(&source, false) {
+            Ok(Some(bytes)) => mirror_bytes(&bytes, &source, &copy, name),
+            Ok(None) if name == "settings.json" && !copy.exists() => write_empty_pi_settings(&copy),
+            Ok(None) => {}
+            Err(error) => log::warn!("failed to read the global Pi {name}: {error}"),
+        }
+    }
 }
 
 fn write_empty_pi_settings(path: &Path) {
-    if let Err(error) = std::fs::write(path, "{}") {
+    if let Err(error) = write_file_atomically(path, b"{}") {
         log::warn!("failed to write Pi settings: {error}");
     }
 }
@@ -703,48 +710,26 @@ pub fn resync_pi_from_global() -> std::io::Result<usize> {
     Ok(refreshed)
 }
 
-pub(super) fn force_mirror_pi_config(source_agent: &Path, agent_dir: &Path) -> std::io::Result<usize> {
-    let mut refreshed = 0;
-    for name in ["auth.json", "models.json", "models-store.json"] {
-        let source = source_agent.join(name);
-        if !source.is_file() {
-            continue;
-        }
-        let copy = agent_dir.join(name);
-        forget_mirror(&copy)?;
-        mirror_file(&source, &copy, name);
-        if std::fs::read(&copy)? != std::fs::read(&source)? {
-            return Err(std::io::Error::other(format!("failed to refresh Pi {name}")));
-        }
-        refreshed += 1;
-    }
-    let settings_source = source_agent.join("settings.json");
-    let settings_copy = agent_dir.join("settings.json");
-    if settings_source.is_file() {
-        forget_mirror(&settings_copy)?;
-        mirror_pi_settings(&settings_source, &settings_copy);
-        let Some(settings) = read_json(&settings_source) else {
-            return Err(std::io::Error::other("failed to read global Pi settings"));
-        };
-        let expected = serde_json::to_string_pretty(&isolated_pi_settings(&settings))
-            .map_err(std::io::Error::other)?;
-        if std::fs::read(&settings_copy)? != expected.as_bytes() {
-            return Err(std::io::Error::other("failed to refresh Pi settings"));
-        }
-        refreshed += 1;
-    }
-    Ok(refreshed)
-}
-
-fn forget_mirror(copy: &Path) -> std::io::Result<()> {
-    for path in [copy.to_path_buf(), mirror_record_path(copy)] {
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+pub(super) fn force_mirror_pi_config(
+    source_agent: &Path,
+    agent_dir: &Path,
+) -> std::io::Result<usize> {
+    let mut files = Vec::new();
+    for name in PI_CONFIG_FILES {
+        let bytes = read_pi_config(&source_agent.join(name), true).map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!("failed to read global Pi {name}: {error}"),
+            )
+        })?;
+        if let Some(bytes) = bytes {
+            files.push((name, bytes));
         }
     }
-    Ok(())
+    for (name, bytes) in &files {
+        write_mirrored_file(&agent_dir.join(name), bytes, digest(bytes))?;
+    }
+    Ok(files.len())
 }
 
 /// Guarantee the isolated Pi home points at a provider it can actually use.
@@ -953,8 +938,8 @@ fn local_provider_entry() -> Value {
 }
 
 fn write_json_file(path: &Path, value: &Value) -> std::io::Result<()> {
-    let text = serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_owned());
-    std::fs::write(path, text)
+    let bytes = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
+    write_file_atomically(path, &bytes)
 }
 
 /// Read the real error Pi recorded for a session, because ACP itself only
