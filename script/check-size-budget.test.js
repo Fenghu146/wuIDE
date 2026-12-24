@@ -8,6 +8,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { after, test } = require('node:test');
+const { spawnSync } = require('node:child_process');
 
 const { checkScope, collectFiles, violationsOf } = require('./check-size-budget.js');
 
@@ -100,4 +101,22 @@ test('the advisory mode keeps the build green and the required mode fails it', (
     const required = run(['--mode', 'required']);
     assert.equal(required.code, 1);
     assert.ok(required.output.some((line) => line.includes('error')));
+});
+
+test('help works without positional arguments and machine-readable output stays JSON', () => {
+    const command = (...args) => spawnSync(process.execPath, [path.join(__dirname, 'check-size-budget.js'), ...args], {
+        encoding: 'utf8',
+    });
+    const help = command('--help');
+    assert.equal(help.status, 0);
+    assert.match(help.stdout, /Usage:/);
+    const root = createFixture('json', { 'IDE-x86_64.exe': 1500, 'ide-linux-x86_64.tar.gz': 3500, 'extra.bin': 1500 });
+    const budgetPath = path.join(temporaryDirectory, 'json-budget.json');
+    fs.writeFileSync(budgetPath, JSON.stringify({ scopes: { main: scopeBudget } }));
+    const required = command('--json', '--mode', 'required', '--budget', budgetPath, 'main', root);
+    assert.equal(required.status, 1);
+    const parsed = JSON.parse(required.stdout);
+    assert.equal(parsed.report.total.measured, 6500);
+    assert.equal(parsed.report.total.status, 'over-budget');
+    assert.ok(parsed.violations.some((violation) => violation.includes('extra.bin')));
 });

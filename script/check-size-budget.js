@@ -57,6 +57,9 @@ function parseArguments(argv) {
             positional.push(argument);
         }
     }
+    if (options.help) {
+        return options;
+    }
     if (positional.length !== 2) {
         throw new Error('A scope and an artifact directory are required.');
     }
@@ -111,7 +114,7 @@ function checkScope({ scope, scopeBudget, sizes }) {
         results.push({ name, measured, baseline: limits.baseline_bytes, budget: limits.budget_bytes, status });
     }
     const unbudgeted = [...sizes.keys()].filter((name) => !(name in assets)).sort();
-    const measuredTotal = results.reduce((total, result) => total + (result.measured || 0), 0);
+    const measuredTotal = [...sizes.values()].reduce((total, size) => total + size, 0);
     const total = scopeBudget.total || {};
     const totalStatus = total.budget_bytes === undefined ? 'unknown' : measuredTotal > total.budget_bytes ? 'over-budget' : 'ok';
     return {
@@ -199,9 +202,9 @@ function main(argv) {
     const violations = violationsOf(report);
     if (options.json) {
         console.log(JSON.stringify({ mode, report, violations }, null, 2));
-    } else {
-        console.log(formatReport(report, mode));
+        return violations.length > 0 && mode === 'required' ? 1 : 0;
     }
+    console.log(formatReport(report, mode));
     if (violations.length === 0) {
         console.log('Every asset is within its size budget.');
         return 0;

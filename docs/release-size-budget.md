@@ -104,9 +104,8 @@ remote server release：
 
 切换方式（三选一，优先级从高到低）：
 
-1. 把 `release.yml` 里两个 job 的 `WU_SIZE_BUDGET_MODE` 改成 `required`（改动最小，回滚也最容易）；
-2. 把 `script/size-budget.json` 的 `"mode"` 改成 `"required"`；
-3. 临时验证：`WU_SIZE_BUDGET_MODE=required node script/check-size-budget.js main artifacts`。
+1. 把 `script/size-budget.json` 的 `"mode"` 改成 `"required"`（两个发布 job 同时生效）；
+2. 临时验证：`WU_SIZE_BUDGET_MODE=required node script/check-size-budget.js main artifacts`。
 
 命令行 `--mode` 的优先级最高，其次是环境变量 `WU_SIZE_BUDGET_MODE`，最后是阈值文件里的 `mode`。
 

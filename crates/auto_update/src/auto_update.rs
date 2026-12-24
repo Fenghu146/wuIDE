@@ -915,9 +915,19 @@ impl AutoUpdater {
         // before that carry the server binary in the IDE release, so the IDE
         // release stays the fallback.
         if asset == "wu-remote-server" {
-            let releases = Self::remote_server_releases(this, version, cx).await;
-            return Self::find_release_asset(&releases, asset, os, arch, http_client.as_ref())
-                .await;
+            let (releases, failures) = Self::remote_server_releases(this, version, cx).await;
+            let result =
+                Self::find_release_asset(&releases, asset, os, arch, http_client.as_ref()).await;
+            return if failures.is_empty() {
+                result
+            } else {
+                result.with_context(|| {
+                    t!(
+                        "Failed to fetch release metadata: {failures}",
+                        failures = failures.join("; ")
+                    )
+                })
+            };
         }
 
         let release = Self::fetch_release(this, version, cx).await?;
@@ -936,24 +946,35 @@ impl AutoUpdater {
         this: &Entity<Self>,
         version: Option<Version>,
         cx: &mut AsyncApp,
-    ) -> Vec<GitHubRelease> {
+    ) -> (Vec<GitHubRelease>, Vec<String>) {
         let mut releases = Vec::new();
+        let mut failures = Vec::new();
 
         let ide_release = match Self::fetch_release(this, version.clone(), cx).await {
             Ok(release) => Some(release),
             Err(error) => {
                 log::warn!("Could not read the IDE release: {error:#}");
+                let ide_tag = version
+                    .as_ref()
+                    .map(|version| format!("v{version}"))
+                    .unwrap_or_else(|| "latest".to_string());
+                failures.push(format!("{ide_tag}: {error:#}"));
                 None
             }
         };
 
         for tag in Self::remote_server_release_tags(
             version.as_ref(),
-            ide_release.as_ref().map(|release| release.tag_name.as_str()),
+            ide_release
+                .as_ref()
+                .map(|release| release.tag_name.as_str()),
         ) {
             match Self::fetch_release_by_tag(this, &tag, cx).await {
                 Ok(release) => releases.push(release),
-                Err(error) => log::warn!("There is no remote server release {tag}: {error:#}"),
+                Err(error) => {
+                    log::warn!("Could not read the remote server release {tag}: {error:#}");
+                    failures.push(format!("{tag}: {error:#}"));
+                }
             }
         }
 
@@ -961,7 +982,7 @@ impl AutoUpdater {
             releases.push(release);
         }
 
-        releases
+        (releases, failures)
     }
 
     /// The tags of the releases that may carry the remote server asset.
@@ -1004,13 +1025,18 @@ impl AutoUpdater {
             }
         }
 
+        let searched = if searched.is_empty() {
+            t!("No release").to_string()
+        } else {
+            searched.join(", ")
+        };
         anyhow::bail!(
-            "no release carries the asset {asset_name}; searched: {}",
-            if searched.is_empty() {
-                "no release".to_string()
-            } else {
-                searched.join(", ")
-            }
+            "{}",
+            t!(
+                "No release carries the asset {asset}; searched: {releases}",
+                asset = asset_name,
+                releases = searched,
+            )
         )
     }
 
@@ -1026,7 +1052,8 @@ impl AutoUpdater {
                 Self::fetch_release_by_tag(this, &format!("v{version}"), cx).await
             }
             None => {
-                Self::fetch_release_at_url(this, format!("{GITHUB_RELEASES_API_URL}/latest"), cx).await
+                Self::fetch_release_at_url(this, format!("{GITHUB_RELEASES_API_URL}/latest"), cx)
+                    .await
             }
         }
     }
@@ -1041,8 +1068,12 @@ impl AutoUpdater {
                 .await?;
         anyhow::ensure!(
             release.tag_name == tag,
-            "release tag {} does not match requested tag {tag}",
-            release.tag_name
+            "{}",
+            t!(
+                "Release tag {actual} does not match requested tag {expected}",
+                actual = release.tag_name,
+                expected = tag,
+            )
         );
         Ok(release)
     }
@@ -1142,8 +1173,11 @@ impl AutoUpdater {
         else {
             anyhow::ensure!(
                 !require_signature,
-                "release {} has no signed update manifest; refusing unauthenticated download",
-                release.tag_name
+                "{}",
+                t!(
+                    "Release {tag} has no signed update manifest; refusing unauthenticated download",
+                    tag = release.tag_name,
+                )
             );
             log::warn!(
                 "release {} has no signed update manifest; publisher identity is not proven",

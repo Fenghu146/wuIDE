@@ -338,10 +338,7 @@ jobs:
       # and even with it off the job publishes only from a tag ref, so building a
       # branch can never create a release or a tag.
       PUBLISH: ${{ (github.event_name == 'push' || startsWith(github.ref, 'refs/tags/')) && inputs.skip_release != true }}
-      # The size budget reports the size of every asset and keeps the build
-      # green. Set it to "required" once two releases have been measured
-      # against the budgets in script/size-budget.json.
-      WU_SIZE_BUDGET_MODE: advisory
+      # script/size-budget.json controls both release jobs' budget mode.
     steps:
       # The two releases belong together: the remote server of a version lives
       # in the release of its own, and a client of that version downloads it
@@ -417,8 +414,6 @@ jobs:
     env:
       # A `workflow_dispatch` run is a dry run, see the release job above.
       PUBLISH: ${{ (github.event_name == 'push' || startsWith(github.ref, 'refs/tags/')) && inputs.skip_release != true }}
-      # See the release job above for what this mode means.
-      WU_SIZE_BUDGET_MODE: advisory
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
