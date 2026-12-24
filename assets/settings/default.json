@@ -2052,8 +2052,10 @@
   //
   "file_types": {
     "JSONC": [
+      "**/.wu/*.json",
       "**/.zed/*.json",
       "**/.vscode/**/*.json",
+      "**/{wu,Wu,wuide,WuIDE}/{settings,keymap,tasks,debug}.json",
       "**/{zed,Zed}/{settings,keymap,tasks,debug}.json",
       "tsconfig*.json",
     ],
