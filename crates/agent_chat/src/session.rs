@@ -1887,6 +1887,7 @@ impl AgentSession {
         self.metadata
             .checkpoints
             .retain(|existing| existing.turn != turn);
+        let checkpoint_root = checkpoint.root.clone();
         self.metadata.checkpoints.push(checkpoint);
         self.metadata
             .checkpoints
@@ -1899,7 +1900,15 @@ impl AgentSession {
         if extra > 0 {
             self.metadata.checkpoints.drain(..extra);
         }
-        self.save_metadata(cx);
+        let oldest_turn = if self.metadata.checkpoints.len() == crate::checkpoint::MAX_CHECKPOINTS {
+            self.metadata.checkpoints.first().map(|checkpoint| checkpoint.turn)
+        } else {
+            None
+        };
+        self.save_metadata_and_prune_checkpoint(
+            oldest_turn.map(|turn| (self.checkpoint_store.clone(), checkpoint_root, turn)),
+            cx,
+        );
     }
 
     pub fn checkpoint_for_turn(&self, turn: usize) -> Option<crate::checkpoint::TurnCheckpoint> {
@@ -1925,11 +1934,13 @@ impl AgentSession {
         });
         cx.spawn(async move |this, cx| {
             let report = restore.await;
-            // Messages sent meanwhile waited in the queue. Send them now that
-            // the worktree is settled, so each turn still takes a checkpoint.
+            // A partial restore may have left a mixed worktree. Keep queued
+            // prompts available for the user to send manually after inspection.
             this.update(cx, |this, cx| {
                 this.restoring = false;
-                this.send_next_queued(cx);
+                if report.as_ref().is_ok_and(|report| report.failed.is_empty()) {
+                    this.send_next_queued(cx);
+                }
                 cx.notify();
             })
             .log_err();
@@ -1958,11 +1969,22 @@ impl AgentSession {
         let worktree = self.metadata.cwd.clone();
         let session_id = self.metadata.id.clone();
         let store = self.checkpoint_store.clone();
+        // A retained run with background work already owns a read lease. A
+        // second acquisition could deadlock behind a writer waiting for that
+        // very lease; keep the existing guard alive through capture.
+        let retained_lease = if steer.is_some() {
+            self.run.as_ref().and_then(|run| run.lease.clone())
+        } else {
+            None
+        };
         let capture = cx.background_spawn(async move {
             // A restore in any chat of this worktree writes the same files, so
             // the turn holds the worktree lease from before its checkpoint is
             // taken until its run ends.
-            let lease = crate::checkpoint::RunLease::acquire(&worktree).await;
+            let lease = match retained_lease {
+                Some(lease) => lease,
+                None => crate::checkpoint::RunLease::acquire(&worktree).await,
+            };
             let checkpoint =
                 crate::checkpoint::capture(&store, &worktree, &session_id, turn).await;
             (lease, checkpoint)
@@ -2176,7 +2198,9 @@ impl AgentSession {
                         }
                         let applied = this.update(cx, |this, cx| {
                             this.apply_event(event, cx);
-                            this.is_working()
+                            this.working
+                                || !this.background_tasks.is_empty()
+                                || !this.known_tasks.is_empty()
                         });
                         match applied {
                             Ok(working) => {
@@ -2460,6 +2484,14 @@ impl AgentSession {
                 self.touch(cx);
                 if status == DoneStatus::Completed {
                     self.request_smart_title(false, cx);
+                }
+                // Hand the worktree back before a queued turn tries to take
+                // a fresh lease. A waiting restore gets to finish first.
+                if self.background_tasks.is_empty()
+                    && self.known_tasks.is_empty()
+                    && let Some(run) = &mut self.run
+                {
+                    run.lease = None;
                 }
                 if status != DoneStatus::Interrupted {
                     self.send_next_queued(cx);
@@ -2843,6 +2875,14 @@ impl AgentSession {
     }
 
     fn save_metadata(&mut self, cx: &mut Context<Self>) {
+        self.save_metadata_and_prune_checkpoint(None, cx);
+    }
+
+    fn save_metadata_and_prune_checkpoint(
+        &mut self,
+        checkpoint_prune: Option<(PathBuf, PathBuf, usize)>,
+        cx: &mut Context<Self>,
+    ) {
         if self.deleted {
             return;
         }
@@ -2853,10 +2893,17 @@ impl AgentSession {
         self.save_metadata_task = cx.background_spawn(async move {
             previous_save.await;
             let path = metadata_path(&directory, &metadata.id);
-            serde_json::to_vec_pretty(&metadata)
+            let saved = serde_json::to_vec_pretty(&metadata)
                 .map_err(anyhow::Error::from)
-                .and_then(|json| write_atomically(&path, &json))
-                .log_err();
+                .and_then(|json| write_atomically(&path, &json));
+            match saved {
+                Ok(()) => {
+                    if let Some((store, root, oldest_turn)) = checkpoint_prune {
+                        crate::checkpoint::prune_saved(&store, &root, &metadata.id, oldest_turn).await;
+                    }
+                }
+                Err(error) => log::error!("could not save chat metadata: {error:#}"),
+            }
         });
     }
 
