@@ -1,5 +1,7 @@
 use super::*;
-use crate::chat_style::{flavour_word, format_elapsed, gradient_spinner, mix};
+use crate::chat_style::{
+    agent_icon_name, bookmark_icon, flavour_word, format_elapsed, gradient_spinner, mix,
+};
 use gpui::{
     ContentMask, FillOptions, FillRule, Hsla, PathBuilder, PathStyle, Point, TextAlign, TextRun,
     Transformation, radians,
@@ -187,19 +189,8 @@ impl ChatView {
                             tc!("chat", "Save message")
                         }))
                         .child(
-                            icon(
-                                if saved {
-                                    IconName::AgentBookmarkFilled
-                                } else {
-                                    IconName::AgentBookmark
-                                },
-                                14.,
-                            )
-                            .text_color(if saved {
-                                accent(cx)
-                            } else {
-                                muted
-                            }),
+                            icon(bookmark_icon(saved), 14.)
+                                .text_color(if saved { accent(cx) } else { muted }),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
@@ -254,6 +245,11 @@ impl ChatView {
                                         let selection = selection.clone();
                                         menu = menu.item(
                                             ContextMenuEntry::new(kind.label())
+                                                // Keep the standard selection check at the start.
+                                                .custom_icon_path(SharedString::from(
+                                                    agent_icon_name(kind).path(),
+                                                ))
+                                                .icon_position(IconPosition::End)
                                                 .toggleable(IconPosition::Start, is_on)
                                                 .handler(move |_, cx| {
                                                     let mut chosen = selection.borrow_mut();
