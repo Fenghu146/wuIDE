@@ -39,6 +39,11 @@ jobs:
       - name: Markdown unit tests
         run: cargo test -p markdown --lib
 
+      # The SVG renderer tests cover image size, fonts and compressed SVGs
+      # without needing a window or platform renderer.
+      - name: SVG renderer unit tests
+        run: cargo test -p gpui --lib svg_renderer::tests
+
       - name: Agent harness unit tests
         run: cargo test -p agent_harness --lib
 
