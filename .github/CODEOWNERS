@@ -1,0 +1,57 @@
+# Code owners for WuIDE (https://github.com/Fenghu146/wuIDE).
+#
+# Scope of the first version: the conflict-prone areas listed in SYNC.md
+# ("冲突高发区") plus the top-level directories that every upstream sync or
+# release touches. This file is intentionally narrow -- adding a whole-tree
+# ownership map would create rules nobody reviews.
+#
+# Owner identities:
+#   @Fenghu146 is currently the only account with write access to this
+#   repository (verified via the repository collaborators list). Entries that
+#   would need a second owner are marked with "TODO(owner)" and must be
+#   confirmed by the maintainer before they are treated as effective.
+
+# --- SYNC.md conflict-prone areas -------------------------------------------
+
+# Fork-owned ACP driver (acp.rs); upstream also edits claude.rs / codex.rs.
+crates/agent_harness/                @Fenghu146
+# Fork-owned DeepSeek / Pi agents. PR #65 currently works in this directory,
+# so the rule is kept at directory level on purpose (no file-level entries).
+crates/agent_chat/                   @Fenghu146
+# Fork-owned binary/bundle metadata; crates/wu/Cargo.toml is also touched by
+# the release/1.6 line. Directory level for the same reason as above.
+crates/wu/                           @Fenghu146
+# Fork-owned Simplified Chinese translations.
+assets/locales/zh-CN/                @Fenghu146
+# Fork-owned "explain with agent" / "fix with agent" menu entries.
+crates/editor/src/mouse_context_menu.rs  @Fenghu146
+# Fork-owned edit prediction and refresh_edit_predictions hook.
+crates/editor/src/editor.rs          @Fenghu146
+# Both sides change the Linux packaging flow.
+script/bundle-linux                  @Fenghu146
+# Always conflicts on sync; resolution is documented in SYNC.md.
+Cargo.lock                           @Fenghu146
+# Both sides add entries at the top of the file.
+.github/release/CHANGELOG.md         @Fenghu146
+# Fork-owned "first leased at" diagnostics in EntityMap.
+crates/gpui/src/app/entity_map.rs    @Fenghu146
+
+# --- Key directories -------------------------------------------------------
+
+.github/                              @Fenghu146
+script/                               @Fenghu146
+crates/gpui/                          @Fenghu146
+crates/editor/                        @Fenghu146
+assets/locales/                       @Fenghu146
+docs/                                  @Fenghu146
+crates/agent_harness/src/acp.rs       @Fenghu146
+
+# --- Ownership still to confirm -------------------------------------------
+#
+# TODO(owner): the entries below have no second owner yet. This repository is
+# maintained by a single account, so a CODEOWNERS rule only turns into a
+# review request once a second maintainer exists. Confirm the intended owner
+# before relying on these rules.
+#
+# TODO(owner): crates/wu/resources/agents/   (runtime manifest + npm lockfile)
+# TODO(owner): crates/repo_wiki/            (fork-owned repository wiki)
