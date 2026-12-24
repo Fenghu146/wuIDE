@@ -1,3 +1,4 @@
+use futures::StreamExt as _;
 use super::acp_pi::*;
 use super::*;
 use std::ffi::{OsStr, OsString};
@@ -583,20 +584,161 @@ fn permission_response_allows_under_full_access() {
             { "optionId": "allow", "kind": "allow_once" }
         ]
     });
-    let response = permission_response(PermissionMode::FullAccess, &params);
+    let response = permission_response(true, &params);
     assert_eq!(response["outcome"]["optionId"], "allow");
 }
 
 #[test]
-fn permission_response_rejects_when_asking() {
+fn permission_response_rejects_a_denied_request() {
     let params = json!({
         "options": [
             { "optionId": "allow", "kind": "allow_once" },
             { "optionId": "reject", "kind": "reject_once" }
         ]
     });
-    let response = permission_response(PermissionMode::Ask, &params);
+    let response = permission_response(false, &params);
     assert_eq!(response["outcome"]["optionId"], "reject");
+}
+
+#[test]
+fn permission_response_never_grants_persistent_or_unknown_options() {
+    let params = json!({"options": [
+        {"optionId": "persistent", "kind": "allow_always"},
+        {"optionId": "unknown", "kind": "anything"}
+    ]});
+    assert_eq!(
+        permission_response(true, &params)["outcome"]["outcome"],
+        "cancelled"
+    );
+    assert_eq!(
+        permission_response(false, &params)["outcome"]["outcome"],
+        "cancelled"
+    );
+}
+
+fn test_request(cwd: &Path) -> RunRequest {
+    serde_json::from_value(json!({"cwd": cwd.to_string_lossy(), "prompt": "test"})).unwrap()
+}
+
+#[tokio::test]
+async fn image_attachments_are_sent_only_when_agent_supports_them() {
+    let directory = tempfile::tempdir().unwrap();
+    let image = directory.path().join("test.png");
+    std::fs::write(&image, b"\x89PNG\r\n").unwrap();
+    let mut request = test_request(directory.path());
+    request
+        .attachments
+        .push(image.to_string_lossy().into_owned());
+    assert!(prompt_blocks(&request, &json!({})).await.is_err());
+    let init = json!({"agentCapabilities": {"promptCapabilities": {"image": true}}});
+    let blocks = prompt_blocks(&request, &init).await.unwrap();
+    assert_eq!(blocks[1]["type"], "image");
+    assert_eq!(blocks[1]["mimeType"], "image/png");
+    assert_eq!(blocks[1]["data"], "iVBORw0K");
+}
+
+#[test]
+fn pi_config_options_skip_legacy_model_id_but_keep_selected_effort() {
+    assert_eq!(
+        pi_config_options(Some("pi"), Some(ReasoningLevel::Medium)).collect::<Vec<_>>(),
+        [(PI_THINKING_CONFIG_ID, "medium")]
+    );
+    assert_eq!(
+        pi_config_options(Some("provider/model"), None).collect::<Vec<_>>(),
+        [(PI_MODEL_CONFIG_ID, "provider/model")]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_run_routes_permissions_and_preserves_final_updates_without_replay() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let executable = directory.path().join("fake-acp");
+    // A burst of updates is followed immediately by the response. The harness
+    // must retain the final delta even if it observes the response first.
+    std::fs::write(&executable, r#"#!/bin/sh
+set -eu
+read -r line
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r line
+case "$line" in *session/load*) ;; *) exit 31 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old-history"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"help","description":"Help"}]}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{}}'
+read -r line
+case "$line" in *session/prompt*) ;; *) exit 32 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","id":"approval","method":"session/request_permission","params":{"toolCall":{"kind":"execute","title":"Run test","rawInput":{"command":"echo test"}},"options":[{"optionId":"grant","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}]}}'
+read -r line
+case "$line" in *grant*) ;; *) exit 33 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"first"}}}}' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"last"}}}}' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+"#).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut harness = AcpHarness::deepseek().with_executable(executable);
+    harness.preset.data_dir_flag = None;
+    let mut request = test_request(directory.path());
+    request.resume = Some("saved-session".into());
+    let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let asked_by_agent = asked.clone();
+    let (_steering_tx, steering) = mpsc::channel(1);
+    let (_permission_tx, permission) = tokio::sync::watch::channel(PermissionMode::Ask);
+    let controls = crate::RunControls {
+        request_input: Box::new(move |questions| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let answers = questions
+                .iter()
+                .map(|question| UserInputAnswer {
+                    question_id: question.id.clone(),
+                    labels: vec![crate::PERMISSION_ALLOW.into()],
+                })
+                .collect();
+            asked_by_agent.lock().unwrap().extend(questions);
+            tx.send(answers).unwrap();
+            rx
+        }),
+        steering,
+        interrupt: crate::CancellationToken::new(),
+        permission,
+    };
+    let stream = harness.run(request, controls).await.unwrap();
+    let events = tokio::time::timeout(Duration::from_secs(15), stream.collect::<Vec<_>>())
+        .await
+        .unwrap()
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(events.iter().any(|event| matches!(event, AgentEvent::AvailableCommands { commands } if commands.iter().any(|command| command.name == "help"))));
+    let text: String = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "firstlast");
+    assert!(
+        matches!(events.last(), Some(AgentEvent::Done {status: DoneStatus::Completed, session_id: Some(id), ..}) if id == "saved-session")
+    );
+    let questions = asked.lock().unwrap();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].question, "Run `echo test`?");
+}
+
+#[test]
+fn configured_pi_provider_does_not_probe_the_local_gateway() {
+    let directory = tempfile::tempdir().unwrap();
+    let models = json!({"remote": {"apiKey":"test", "models":[{"id":"selected"}]}});
+    std::fs::write(directory.path().join("models.json"), models.to_string()).unwrap();
+    let settings = directory.path().join("settings.json");
+    ensure_local_pi_provider_with(directory.path(), &settings, || {
+        panic!("unneeded gateway probe")
+    })
+    .unwrap();
+    assert_eq!(read_json(&settings).unwrap()["defaultModel"], "selected");
+    assert_eq!(
+        read_json(&directory.path().join("models.json")).unwrap(),
+        models
+    );
 }
 
 #[test]
@@ -661,7 +803,7 @@ fn credentialed_provider_check_ignores_providers_without_keys() {
 fn unreachable_local_gateway_is_not_seeded_into_pi_config() {
     let dir = tempfile::tempdir().expect("temporary directory");
     let settings_path = dir.path().join("settings.json");
-    ensure_local_pi_provider_with(dir.path(), &settings_path, false)
+    ensure_local_pi_provider_with(dir.path(), &settings_path, || false)
         .expect("unreachable gateway is not an error");
     assert!(
         !dir.path().join("models.json").exists(),
@@ -677,7 +819,7 @@ fn unreachable_local_gateway_is_not_seeded_into_pi_config() {
 fn reachable_local_gateway_is_seeded_as_last_resort() {
     let dir = tempfile::tempdir().expect("temporary directory");
     let settings_path = dir.path().join("settings.json");
-    ensure_local_pi_provider_with(dir.path(), &settings_path, true)
+    ensure_local_pi_provider_with(dir.path(), &settings_path, || true)
         .expect("seeding the local gateway");
     let models: Value = serde_json::from_str(
         &std::fs::read_to_string(dir.path().join("models.json")).expect("models written"),

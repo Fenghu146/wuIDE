@@ -7,26 +7,25 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use futures::StreamExt;
 use i18n::t;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::AsyncBufReadExt;
 use tokio::sync::mpsc;
 
 use crate::jsonrpc::{Incoming, RpcClient};
-use crate::process::{Child, Command, Stdio};
+use crate::process::{Child, Stdio};
 use crate::proto::*;
-use crate::{Harness, HarnessError, RunRequest};
+use crate::{EventSender, Harness, HarnessError, RunRequest, send_event as send};
 
 #[path = "acp_pi.rs"]
 mod acp_pi;
 
-use acp_pi::{git_identity_env, pi_error_message, prepare_pi_home, LOCAL_PROVIDER_ID};
+use acp_pi::{git_identity_env, pi_error_message, prepare_pi_home};
 
 pub use acp_pi::{pi_has_usable_credentials, resync_pi_from_global};
 
@@ -46,14 +45,11 @@ const PI_REASONING_LEVELS: &[ReasoningLevel] = &[
 const PI_MODEL_CONFIG_ID: &str = "model";
 const PI_THINKING_CONFIG_ID: &str = "thought_level";
 
-#[derive(Clone)]
 struct AcpPreset {
     id: HarnessId,
     display_name: &'static str,
     /// Executable searched in the bundled `agents` directories and on `PATH`.
     program: &'static str,
-    /// Extra arguments that always precede the user's own (e.g. a JS entrypoint).
-    args: &'static [&'static str],
     /// Optional JS entrypoint (relative to the agent directory) for agents that
     /// are launched through a bundled Node runtime instead of a native binary.
     js_entry: Option<&'static str>,
@@ -63,7 +59,7 @@ struct AcpPreset {
 }
 
 pub struct AcpHarness {
-    preset: Arc<AcpPreset>,
+    preset: AcpPreset,
     program_override: Option<PathBuf>,
     interrupt_grace: Duration,
     kill_grace: Duration,
@@ -84,7 +80,7 @@ struct Launch {
 impl AcpHarness {
     fn new(preset: AcpPreset) -> Self {
         Self {
-            preset: Arc::new(preset),
+            preset,
             program_override: None,
             interrupt_grace: Duration::from_secs(2),
             kill_grace: Duration::from_secs(3),
@@ -96,7 +92,6 @@ impl AcpHarness {
             id: HarnessId::Dsh,
             display_name: "DeepSeek",
             program: "dsh-acp",
-            args: &[],
             js_entry: None,
             data_dir_flag: Some("--data-dir"),
             fallback_models: &[("deepseek-flash", "DeepSeek Flash")],
@@ -108,7 +103,6 @@ impl AcpHarness {
             id: HarnessId::Pi,
             display_name: "Pi",
             program: "node",
-            args: &[],
             js_entry: Some("node_modules/pi-acp/dist/index.js"),
             data_dir_flag: None,
             fallback_models: &[("pi", "Pi")],
@@ -165,8 +159,7 @@ impl AcpHarness {
             agent_dir = self.agent_dir_for_entry(&program, entry, dirs)?;
             args.push(agent_dir.join(entry).to_string_lossy().into_owned());
         }
-        args.extend(self.preset.args.iter().map(|a| (*a).to_owned()));
-        self.push_data_dir(&mut args);
+        self.push_data_dir(&mut args)?;
         let bin = agent_dir.join("node_modules").join(".bin");
         // npm's POSIX shims exec `node` from PATH, so the bundled node next to
         // them has to come first for the runtime to be used even on machines
@@ -206,21 +199,15 @@ impl AcpHarness {
     /// Point the agent at an isolated data directory inside Wu's own folder so
     /// its plugins, credentials and session state never touch the machine's
     /// globally installed agent.
-    fn push_data_dir(&self, args: &mut Vec<String>) {
+    fn push_data_dir(&self, args: &mut Vec<String>) -> Result<(), HarnessError> {
         let Some(flag) = self.preset.data_dir_flag else {
-            return;
+            return Ok(());
         };
-        let slug = match self.preset.id {
-            HarnessId::Dsh => "deepseek",
-            HarnessId::Pi => "pi",
-            _ => "agent",
-        };
-        let dir = paths::agents_data_dir().join(slug);
-        if let Err(error) = std::fs::create_dir_all(&dir) {
-            log::warn!("failed to create ACP agent data dir {dir:?}: {error}");
-        }
+        let dir = paths::agents_data_dir().join("deepseek");
+        std::fs::create_dir_all(&dir)?;
         args.push(flag.to_owned());
         args.push(dir.to_string_lossy().into_owned());
+        Ok(())
     }
 }
 
@@ -296,10 +283,14 @@ impl Harness for AcpHarness {
         request: RunRequest,
         controls: crate::RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        if request.resume.is_none() && request.fork.is_some() {
+            return Err(HarnessError::Protocol(
+                "Native session forks are not supported by this ACP agent".into(),
+            ));
+        }
         let launch = self.resolve_launch(&session_roots(Path::new(&request.cwd)))?;
-        let (event_tx, event_rx) = mpsc::channel::<Result<AgentEvent, HarnessError>>(256);
+        let (event_tx, events) = crate::event_stream();
         let harness_id = self.preset.id;
-        let deepseek_api_key = request.deepseek_api_key.clone();
         let interrupt_grace = self.interrupt_grace;
         let kill_grace = self.kill_grace;
         tokio::spawn(async move {
@@ -309,16 +300,12 @@ impl Harness for AcpHarness {
                 controls,
                 event_tx,
                 harness_id,
-                deepseek_api_key,
                 interrupt_grace,
                 kill_grace,
             )
             .await;
         });
-        Ok(futures::stream::unfold(event_rx, |mut receiver| async move {
-            receiver.recv().await.map(|event| (event, receiver))
-        })
-        .boxed())
+        Ok(events)
     }
 }
 
@@ -330,25 +317,39 @@ impl AcpHarness {
     fn pi_models(&self, project_roots: &[PathBuf]) -> Option<Vec<Model>> {
         let launch = self.resolve_launch(project_roots).ok()?;
         let (_home, agent_dir) = prepare_pi_home(&launch.program, &launch.agent_dir)?;
-        let ladder = PI_REASONING_LEVELS.to_vec();
         let mut models = Vec::new();
         let mut seen = HashSet::new();
 
         let json = read_json(&agent_dir.join("models.json"))?;
-        let providers = provider_entries(&json)?;
-
-        // The local provider leads so it becomes Wu's default; the rest keep the
-        // order cc-switch wrote them in.
-        let mut names: Vec<&String> = providers.keys().collect();
-        names.sort_by_key(|name| u8::from(name.as_str() != LOCAL_PROVIDER_ID));
-        for name in names {
-            let entry = &providers[name];
-            let has_key = entry
-                .get("apiKey")
-                .and_then(Value::as_str)
-                .is_some_and(|key| !key.is_empty());
-            if has_key {
-                collect_models(&mut models, &mut seen, name, entry, &ladder);
+        for (provider, entry) in acp_pi::credentialed_providers(&json) {
+            for model in entry
+                .get("models")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let Some(model_id) = model
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                else {
+                    continue;
+                };
+                let id = format!("{provider}/{model_id}");
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                let name = model
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(model_id);
+                models.push(Model {
+                    id,
+                    label: format!("{provider}/{name}"),
+                    description: None,
+                    reasoning_levels: PI_REASONING_LEVELS.to_vec(),
+                    options: Vec::new(),
+                });
             }
         }
 
@@ -362,64 +363,6 @@ fn read_json(path: &Path) -> Option<Value> {
         .and_then(|text| serde_json::from_str(&text).ok())
 }
 
-/// Both `models.json` and `models-store.json` nest providers under `providers`;
-/// tolerate a flat `{ provider: {...} }` layout too.
-fn provider_entries(value: &Value) -> Option<&serde_json::Map<String, Value>> {
-    if let Some(map) = value.get("providers").and_then(Value::as_object) {
-        return Some(map);
-    }
-    let map = value.as_object()?;
-    if !map.is_empty() && map.values().all(Value::is_object) {
-        Some(map)
-    } else {
-        None
-    }
-}
-
-fn collect_models(
-    out: &mut Vec<Model>,
-    seen: &mut HashSet<String>,
-    provider: &str,
-    entry: &Value,
-    ladder: &[ReasoningLevel],
-) {
-    let Some(list) = entry.get("models").and_then(Value::as_array) else {
-        return;
-    };
-    for model in list {
-        let Some(id) = model.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        let name = model.get("name").and_then(Value::as_str).unwrap_or(id);
-        push_pi_model(
-            out,
-            seen,
-            &format!("{provider}/{id}"),
-            &format!("{provider}/{name}"),
-            ladder,
-        );
-    }
-}
-
-fn push_pi_model(
-    out: &mut Vec<Model>,
-    seen: &mut HashSet<String>,
-    id: &str,
-    label: &str,
-    ladder: &[ReasoningLevel],
-) {
-    if id.is_empty() || !seen.insert(id.to_owned()) {
-        return;
-    }
-    out.push(Model {
-        id: id.to_owned(),
-        label: label.to_owned(),
-        description: None,
-        reasoning_levels: ladder.to_vec(),
-        options: Vec::new(),
-    });
-}
-
 fn pi_thinking_value(level: ReasoningLevel) -> &'static str {
     match level {
         ReasoningLevel::Minimal => "minimal",
@@ -430,46 +373,16 @@ fn pi_thinking_value(level: ReasoningLevel) -> &'static str {
     }
 }
 
-/// Push the chosen model and thinking effort to Pi before a prompt. Selecting a
-/// missing model or an unsupported effort is not fatal — the run continues on
-/// the agent's current settings — so failures are logged, not surfaced.
-async fn apply_pi_selection(
-    client: &RpcClient,
-    session_id: &str,
+fn pi_config_options(
     model: Option<&str>,
     reasoning: Option<ReasoningLevel>,
-) {
-    // Legacy fallback ids (`pi`, `deepseek-flash`) are not real Pi models; leave
-    // them to the agent's own default instead of sending an unknown id.
-    if let Some(model) = model.filter(|model| model.contains('/')) {
-        if let Err(error) = client
-            .request(
-                "session/set_config_option",
-                json!({"sessionId": session_id, "configId": PI_MODEL_CONFIG_ID, "value": model}),
-            )
-            .await
-        {
-            log::warn!("failed to select Pi model {model}: {error}");
-        }
-    }
-    if let Some(level) = reasoning {
-        let value = pi_thinking_value(level);
-        if let Err(error) = client
-            .request(
-                "session/set_config_option",
-                json!({"sessionId": session_id, "configId": PI_THINKING_CONFIG_ID, "value": value}),
-            )
-            .await
-        {
-            log::warn!("failed to set Pi thinking level {value}: {error}");
-        }
-    }
-}
-
-type EventSender = mpsc::Sender<Result<AgentEvent, HarnessError>>;
-
-async fn send(events: &EventSender, event: AgentEvent) -> bool {
-    events.send(Ok(event)).await.is_ok()
+) -> impl Iterator<Item = (&'static str, &str)> {
+    // Legacy fallback ids are not real Pi models.
+    model
+        .filter(|model| model.contains('/'))
+        .map(|model| (PI_MODEL_CONFIG_ID, model))
+        .into_iter()
+        .chain(reasoning.map(|level| (PI_THINKING_CONFIG_ID, pi_thinking_value(level))))
 }
 
 async fn drive(
@@ -478,30 +391,42 @@ async fn drive(
     controls: crate::RunControls,
     events: EventSender,
     harness_id: HarnessId,
-    deepseek_api_key: Option<String>,
     interrupt_grace: Duration,
     kill_grace: Duration,
 ) {
+    let interrupt = controls.interrupt.clone();
     if let Err(error) = drive_inner(
         launch,
         request,
         controls,
         &events,
         harness_id,
-        deepseek_api_key,
         interrupt_grace,
         kill_grace,
     )
     .await
     {
-        let message = error.to_string();
-        send(&events, AgentEvent::Error { message: message.clone() }).await;
+        let interrupted = interrupt.is_cancelled();
+        let message = (!interrupted).then(|| error.to_string());
+        if let Some(message) = &message {
+            send(
+                &events,
+                AgentEvent::Error {
+                    message: message.clone(),
+                },
+            )
+            .await;
+        }
         send(
             &events,
             AgentEvent::Done {
-                status: DoneStatus::Errored,
+                status: if interrupted {
+                    DoneStatus::Interrupted
+                } else {
+                    DoneStatus::Errored
+                },
                 result: None,
-                error: Some(message),
+                error: message,
                 session_id: None,
             },
         )
@@ -516,13 +441,12 @@ async fn drive_inner(
     controls: crate::RunControls,
     events: &EventSender,
     harness_id: HarnessId,
-    deepseek_api_key: Option<String>,
     interrupt_grace: Duration,
     kill_grace: Duration,
 ) -> Result<(), HarnessError> {
     let cwd = resolve_cwd(&request.cwd)?;
 
-    let mut command = Command::new(&launch.program);
+    let mut command = crate::process::command(&launch.program);
     command
         .args(&launch.args)
         .current_dir(&cwd)
@@ -530,32 +454,27 @@ async fn drive_inner(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(windows)]
-    {
-        // Keep the child out of our console window.
-        command.creation_flags(0x0800_0000);
-    }
-    if !launch.path_prepend.is_empty() {
-        let mut paths = launch.path_prepend.clone();
-        if let Some(existing) = std::env::var_os("PATH") {
-            paths.extend(std::env::split_paths(&existing));
-        }
-        command.env("PATH", std::env::join_paths(paths).unwrap_or_default());
-    }
+    #[cfg(unix)]
+    command.process_group(0);
+    crate::compose_path(
+        command.as_std_mut(),
+        launch.path_prepend.iter().map(PathBuf::as_path),
+    );
     // The in-app setting outranks an inherited DEEPSEEK_API_KEY. When it is empty the
     // child keeps the environment it inherited, so scripted runs still work and
     // dsh-acp's own --api-key flag stays available.
     if harness_id == HarnessId::Dsh
-        && let Some(api_key) = deepseek_api_key.filter(|key| !key.trim().is_empty())
+        && let Some(api_key) = request
+            .deepseek_api_key
+            .as_deref()
+            .filter(|key| !key.trim().is_empty())
     {
         command.env("DEEPSEEK_API_KEY", api_key);
     }
     // pi-acp resolves the `pi` executable itself; give it an absolute path so it
     // works when `pi` lives in our bundled node_modules instead of the machine.
-    if harness_id == HarnessId::Pi
-        && let Some(parent) = launch.program.parent()
-    {
-        let bin = parent.join("node_modules").join(".bin");
+    if harness_id == HarnessId::Pi {
+        let bin = launch.agent_dir.join("node_modules").join(".bin");
         let candidate = if cfg!(windows) {
             bin.join("pi.cmd")
         } else {
@@ -570,7 +489,11 @@ async fn drive_inner(
     // they never write into (or read plugin state from) the machine-wide install,
     // and so the sandboxed app never has to touch the user's real home.
     let pi_home = if harness_id == HarnessId::Pi {
-        prepare_pi_home(&launch.program, &launch.agent_dir)
+        Some(
+            prepare_pi_home(&launch.program, &launch.agent_dir).ok_or_else(|| {
+                HarnessError::Protocol("Could not prepare isolated Pi home".into())
+            })?,
+        )
     } else {
         None
     };
@@ -587,191 +510,25 @@ async fn drive_inner(
         HarnessError::NotInstalled(format!("{} ({error})", launch.program.display()))
     })?;
 
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| HarnessError::Protocol("agent stdin unavailable".into()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| HarnessError::Protocol("agent stdout unavailable".into()))?;
-    if let Some(stderr) = child.stderr.take() {
-        tokio::spawn(async move {
-            let mut lines = tokio::io::BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                log::debug!(target: "agent_harness::acp", "{line}");
-            }
-        });
-    }
-
-    let (client, mut incoming) = RpcClient::new(stdin, stdout);
-
-    let init = client
-        .request(
-            "initialize",
-            json!({
-                "protocolVersion": ACP_PROTOCOL_VERSION,
-                "clientCapabilities": {
-                    "fs": {"readTextFile": false, "writeTextFile": false},
-                    "terminal": false
-                },
-                "clientInfo": {"name": "IDE", "version": env!("CARGO_PKG_VERSION")}
-            }),
-        )
-        .await?;
-    tracing::debug!(target: "agent_harness::acp", "initialize: {init}");
-
-    let session = match request.resume.as_deref() {
-        Some(previous) => match client
-            .request(
-                "session/load",
-                json!({
-                    "sessionId": previous,
-                    "cwd": cwd.to_string_lossy(),
-                    "mcpServers": &request.mcp_servers
-                }),
-            )
-            .await
-        {
-            Ok(loaded) => loaded,
-            Err(error) => {
-                log::debug!(
-                    target: "agent_harness::acp",
-                    "session/load failed, starting a new session: {error}"
-                );
-                client
-                    .request(
-                        "session/new",
-                        json!({ "cwd": cwd.to_string_lossy(), "mcpServers": &request.mcp_servers }),
-                    )
-                    .await?
-            }
-        },
-        None => {
-            client
-                .request(
-                    "session/new",
-                    json!({ "cwd": cwd.to_string_lossy(), "mcpServers": &request.mcp_servers }),
-                )
-                .await?
-        }
-    };
-    let session_id = session
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| request.resume.clone())
-        .ok_or_else(|| HarnessError::Protocol("agent did not return a sessionId".into()))?;
-
-    // ACP `session/load` replays the stored conversation as `session/update`
-    // notifications so a fresh client can rebuild its view. Wu keeps its own
-    // transcript and renders it separately, so anything queued before we send
-    // the prompt is history replay, not this turn's output. Drop it, otherwise
-    // every resumed turn shows the previous answer again. Answer any request the
-    // agent made while replaying so it is not left waiting.
-    while let Ok(message) = incoming.try_recv() {
-        if let Incoming::Request {
-            id,
-            method,
-            params,
-        } = message
-        {
-            handle_request(&client, &id, &method, &params, &controls.permission);
-        }
-    }
-
-    if harness_id == HarnessId::Pi {
-        apply_pi_selection(&client, &session_id, request.model.as_deref(), request.reasoning)
-            .await;
-    }
-
-    let assistant_message_id = uuid::Uuid::new_v4().to_string();
-    send(
+    let approval_lifetime = controls.interrupt.child_token();
+    let result = drive_session(
+        &mut child,
+        &cwd,
+        &request,
+        &controls,
+        &approval_lifetime,
         events,
-        AgentEvent::SessionStarted {
-            harness: harness_id,
-            model: request.model.clone().unwrap_or_default(),
-            tools: Vec::new(),
-            cwd: cwd.to_string_lossy().into_owned(),
-            session_id: session_id.clone(),
-            assistant_message_id,
-        },
+        harness_id,
     )
     .await;
-
-    let prompt = prompt_blocks(&request);
-    let prompt_future = client.request_now(
-        "session/prompt",
-        json!({ "sessionId": session_id, "prompt": prompt }),
-    );
-    let (done_tx, mut done_rx) = mpsc::channel::<Result<Value, HarnessError>>(1);
-    tokio::spawn(async move {
-        let result = prompt_future.await;
-        let _ = done_tx.send(result).await;
-    });
-
-    let _steering = controls.steering;
-    let interrupt = controls.interrupt;
-    let permission = controls.permission;
-
-    let mut final_status = DoneStatus::Completed;
-    let mut final_error: Option<String> = None;
-    let mut saw_output = false;
-
-    loop {
-        tokio::select! {
-            _ = interrupt.cancelled() => {
-                client.notify("session/cancel", Some(json!({ "sessionId": session_id })));
-                final_status = DoneStatus::Interrupted;
-                break;
-            }
-            result = done_rx.recv() => {
-                match result {
-                    Some(Ok(value)) => {
-                        let stop = value.get("stopReason").and_then(Value::as_str).unwrap_or("end_turn");
-                        match stop {
-                            "cancelled" => final_status = DoneStatus::Interrupted,
-                            "refusal" => {
-                                final_status = DoneStatus::Errored;
-                                final_error = Some(t!("The agent refused the request.").to_string());
-                            }
-                            _ => final_status = DoneStatus::Completed,
-                        }
-                    }
-                    Some(Err(error)) => {
-                        final_status = DoneStatus::Errored;
-                        final_error = Some(error.to_string());
-                    }
-                    None => break,
-                }
-                break;
-            }
-            message = incoming.recv() => {
-                match message {
-                    Some(Incoming::Notification { method, params }) => {
-                        if method == "session/update" && handle_update(&params, events).await {
-                            saw_output = true;
-                        }
-                    }
-                    Some(Incoming::Request { id, method, params }) => {
-                        handle_request(&client, &id, &method, &params, &permission);
-                    }
-                    Some(Incoming::Eof) | None => {
-                        final_status = DoneStatus::Errored;
-                        final_error = Some(t!("The agent exited before finishing.").to_string());
-                        break;
-                    }
-                }
-            }
-        }
+    approval_lifetime.cancel();
+    if !matches!(
+        tokio::time::timeout(interrupt_grace, child.wait()).await,
+        Ok(Ok(_))
+    ) {
+        crate::shutdown_child(&mut child, kill_grace).await;
     }
-
-    // Give the child a moment, then stop it.
-    let _ = tokio::time::timeout(interrupt_grace, child.wait()).await;
-    if child.try_wait().ok().flatten().is_none() {
-        let _ = child.start_kill();
-        let _ = tokio::time::timeout(kill_grace, child.wait()).await;
-    }
+    let (mut final_status, mut final_error, session_id, saw_output) = result?;
 
     // Pi reports a failed model call as `end_turn` over ACP and never forwards
     // the error text (it may even stream retry notices as normal text), so the
@@ -807,9 +564,170 @@ async fn drive_inner(
     Ok(())
 }
 
+async fn drive_session(
+    child: &mut Child,
+    cwd: &Path,
+    request: &RunRequest,
+    controls: &crate::RunControls,
+    approval_lifetime: &crate::CancellationToken,
+    events: &EventSender,
+    harness_id: HarnessId,
+) -> Result<(DoneStatus, Option<String>, String, bool), HarnessError> {
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| HarnessError::Protocol("agent stdin unavailable".into()))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| HarnessError::Protocol("agent stdout unavailable".into()))?;
+    if let Some(stderr) = child.stderr.take() {
+        tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                log::debug!(target: "agent_harness::acp", "{line}");
+            }
+        });
+    }
+
+    let (client, incoming) = RpcClient::new(stdin, stdout);
+    let mut setup = AcpSetup {
+        client,
+        incoming,
+        controls,
+        approval_lifetime,
+        events,
+    };
+
+    let init = setup
+        .request(
+            "initialize",
+            json!({
+                "protocolVersion": ACP_PROTOCOL_VERSION,
+                "clientCapabilities": {
+                    "fs": {"readTextFile": false, "writeTextFile": false},
+                    "terminal": false
+                },
+                "clientInfo": {"name": "IDE", "version": env!("CARGO_PKG_VERSION")}
+            }),
+        )
+        .await?;
+    tracing::debug!(target: "agent_harness::acp", "initialize: {init}");
+
+    let new_params = json!({"cwd": cwd.to_string_lossy(), "mcpServers": &request.mcp_servers});
+    let mut loaded_id = None;
+    let session = if let Some(previous) = request.resume.as_deref() {
+        let mut params = new_params.clone();
+        params["sessionId"] = json!(previous);
+        match setup.request("session/load", params).await {
+            Ok(loaded) => {
+                loaded_id = Some(previous);
+                loaded
+            }
+            Err(error) if controls.interrupt.is_cancelled() => return Err(error),
+            Err(error) => {
+                log::debug!(target: "agent_harness::acp", "session/load failed, starting a new session: {error}");
+                setup.request("session/new", new_params).await?
+            }
+        }
+    } else {
+        setup.request("session/new", new_params).await?
+    };
+    let session_id = session
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .or(loaded_id)
+        .map(str::to_owned)
+        .ok_or_else(|| HarnessError::Protocol("agent did not return a sessionId".into()))?;
+
+    if harness_id == HarnessId::Pi {
+        for (config_id, value) in pi_config_options(request.model.as_deref(), request.reasoning) {
+            setup
+                .request(
+                    "session/set_config_option",
+                    json!({"sessionId": session_id, "configId": config_id, "value": value}),
+                )
+                .await?;
+        }
+    }
+
+    let AcpSetup {
+        client,
+        mut incoming,
+        ..
+    } = setup;
+    let assistant_message_id = uuid::Uuid::new_v4().to_string();
+    send(
+        events,
+        AgentEvent::SessionStarted {
+            harness: harness_id,
+            model: request.model.clone().unwrap_or_default(),
+            tools: Vec::new(),
+            cwd: cwd.to_string_lossy().into_owned(),
+            session_id: session_id.clone(),
+            assistant_message_id,
+        },
+    )
+    .await;
+
+    let prompt = prompt_blocks(request, &init).await?;
+    let mut prompt_future = client.request_now(
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": prompt }),
+    );
+    let mut saw_output = false;
+
+    let (final_status, final_error) = loop {
+        tokio::select! {
+            biased;
+            _ = controls.interrupt.cancelled() => {
+                client.notify("session/cancel", Some(json!({ "sessionId": session_id })));
+                break (DoneStatus::Interrupted, None);
+            }
+            result = &mut prompt_future => {
+                // The JSON-RPC reader enqueues notifications before resolving the
+                // response. Preserve all deltas that arrived before completion.
+                while let Ok(message) = incoming.try_recv() {
+                    if let Incoming::Notification { method, params } = message
+                        && method == "session/update"
+                        && handle_update(&params, events).await
+                    {
+                        saw_output = true;
+                    }
+                }
+                break match result {
+                    Ok(value) => match value.get("stopReason").and_then(Value::as_str) {
+                        Some("cancelled") => (DoneStatus::Interrupted, None),
+                        Some("refusal") => (DoneStatus::Errored, Some(t!("The agent refused the request.").to_string())),
+                        _ => (DoneStatus::Completed, None),
+                    },
+                    Err(error) => (DoneStatus::Errored, Some(error.to_string())),
+                };
+            }
+            message = incoming.recv() => {
+                match message {
+                    Some(Incoming::Notification { method, params }) => {
+                        if method == "session/update" && handle_update(&params, events).await {
+                            saw_output = true;
+                        }
+                    }
+                    Some(Incoming::Request { id, method, params }) => {
+                        handle_request(&client, &id, &method, &params, controls, approval_lifetime);
+                    }
+                    Some(Incoming::Eof) | None => {
+                        break (DoneStatus::Errored, Some(t!("The agent exited before finishing.").to_string()));
+                    }
+                }
+            }
+        }
+    };
+
+    Ok::<_, HarnessError>((final_status, final_error, session_id, saw_output))
+}
+
 fn resolve_cwd(cwd: &str) -> Result<PathBuf, HarnessError> {
     if cwd.is_empty() {
-        return std::env::current_dir().map_err(HarnessError::Io);
+        return Ok(crate::executable::scratch_dir());
     }
     let path = PathBuf::from(cwd);
     if !path.is_dir() {
@@ -832,8 +750,91 @@ fn session_roots(cwd: &Path) -> Vec<PathBuf> {
     }
 }
 
-fn prompt_blocks(request: &RunRequest) -> Vec<Value> {
-    vec![json!({ "type": "text", "text": request.prompt })]
+struct AcpSetup<'a> {
+    client: RpcClient,
+    incoming: mpsc::Receiver<Incoming>,
+    controls: &'a crate::RunControls,
+    approval_lifetime: &'a crate::CancellationToken,
+    events: &'a EventSender,
+}
+
+impl AcpSetup<'_> {
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value, HarnessError> {
+        let mut response = self.client.request_now(method, params);
+        loop {
+            let message = tokio::select! {
+                biased;
+                _ = self.controls.interrupt.cancelled() => return Err(HarnessError::Protocol("ACP setup interrupted".into())),
+                result = &mut response => {
+                    while let Ok(message) = self.incoming.try_recv() {
+                        self.handle_message(message).await;
+                    }
+                    return result;
+                }
+                message = self.incoming.recv() => message.ok_or_else(|| HarnessError::Protocol("ACP setup: agent exited before responding".into()))?,
+            };
+            self.handle_message(message).await;
+        }
+    }
+
+    async fn handle_message(&self, message: Incoming) {
+        match message {
+            // The IDE owns conversation history; only retain live configuration.
+            Incoming::Notification { method, params }
+                if method == "session/update"
+                    && params
+                        .pointer("/update/sessionUpdate")
+                        .and_then(Value::as_str)
+                        == Some("available_commands_update") =>
+            {
+                handle_update(&params, self.events).await;
+            }
+            Incoming::Request { id, method, params } => {
+                handle_request(
+                    &self.client,
+                    &id,
+                    &method,
+                    &params,
+                    self.controls,
+                    self.approval_lifetime,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn prompt_blocks(request: &RunRequest, init: &Value) -> Result<Vec<Value>, HarnessError> {
+    use base64::Engine as _;
+    let mut blocks = vec![json!({"type": "text", "text": request.prompt})];
+    if !request.attachments.is_empty()
+        && init
+            .pointer("/agentCapabilities/promptCapabilities/image")
+            .and_then(Value::as_bool)
+            != Some(true)
+    {
+        return Err(HarnessError::Protocol(
+            t!("This agent does not support image attachments.").to_string(),
+        ));
+    }
+    for path in &request.attachments {
+        let bytes = crate::read_inline_image(path).await?.ok_or_else(|| {
+            HarnessError::Protocol(
+                t!("Image attachment exceeds 5 MB: {path}", path = path).to_string(),
+            )
+        })?;
+        let media_type = crate::image_media_type(Path::new(path), &bytes).ok_or_else(|| {
+            HarnessError::Protocol(
+                t!("Unsupported image attachment: {path}", path = path).to_string(),
+            )
+        })?;
+        blocks.push(json!({
+            "type": "image",
+            "mimeType": media_type,
+            "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+        }));
+    }
+    Ok(blocks)
 }
 
 fn handle_request(
@@ -841,13 +842,38 @@ fn handle_request(
     id: &Value,
     method: &str,
     params: &Value,
-    permission: &tokio::sync::watch::Receiver<PermissionMode>,
+    controls: &crate::RunControls,
+    approval_lifetime: &crate::CancellationToken,
 ) {
     match method {
         "session/request_permission" => {
-            let mode = *permission.borrow();
-            let response = permission_response(mode, params);
-            client.respond(id, response);
+            let mode = *controls.permission.borrow();
+            if matches!(mode, PermissionMode::FullAccess | PermissionMode::DontAsk) {
+                client.respond(
+                    id,
+                    permission_response(mode == PermissionMode::FullAccess, params),
+                );
+                return;
+            }
+            // An explicit ACP permission request is not an operation the agent
+            // already approved itself. Use the same approval UI as Codex.
+            let tool = params.get("toolCall").unwrap_or(&Value::Null);
+            let title = tool.get("title").and_then(Value::as_str).unwrap_or("tool");
+            let question = crate::tool_permission_prompt(title, &map_tool_call(tool));
+            let question_id = question.id.clone();
+            let answers = (controls.request_input)(vec![question]);
+            let client = client.clone();
+            let id = id.clone();
+            let params = params.clone();
+            let cancel = approval_lifetime.clone();
+            tokio::spawn(async move {
+                let allowed = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => false,
+                    result = answers => result.is_ok_and(|answers| crate::permission_granted(&question_id, &answers)),
+                };
+                client.respond(&id, permission_response(allowed, &params));
+            });
         }
         "fs/read_text_file" | "fs/write_text_file" | "terminal/create" | "terminal/output"
         | "terminal/wait_for_exit" | "terminal/kill" | "terminal/release" => {
@@ -859,47 +885,20 @@ fn handle_request(
     }
 }
 
-fn permission_response(permission: PermissionMode, params: &Value) -> Value {
-    let auto_allow = matches!(
-        permission,
-        PermissionMode::FullAccess
-            | PermissionMode::Auto
-            | PermissionMode::AcceptEdits
-            | PermissionMode::DontAsk
-            | PermissionMode::ApproveForMe
-    );
-    let options = params.get("options").and_then(Value::as_array);
-
-    let option_id = |prefixes: &[&str]| -> Option<String> {
-        options.and_then(|opts| {
-            opts.iter().find_map(|option| {
-                let kind = option.get("kind").and_then(Value::as_str).unwrap_or("");
-                if prefixes.iter().any(|prefix| kind.starts_with(prefix)) {
-                    option
-                        .get("optionId")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                } else {
-                    None
-                }
+fn permission_response(allow: bool, params: &Value) -> Value {
+    // Never persist a one-time approval or choose an unknown first option.
+    let kind = if allow { "allow_once" } else { "reject_once" };
+    let selected = params
+        .get("options")
+        .and_then(Value::as_array)
+        .and_then(|options| {
+            options.iter().find_map(|option| {
+                (option.get("kind").and_then(Value::as_str) == Some(kind))
+                    .then(|| option.get("optionId").and_then(Value::as_str))
+                    .flatten()
             })
-        })
-    };
-
-    let chosen = if auto_allow {
-        option_id(&["allow"]).or_else(|| {
-            options.and_then(|opts| opts.first()).and_then(|option| {
-                option
-                    .get("optionId")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-        })
-    } else {
-        option_id(&["reject"])
-    };
-
-    match chosen {
+        });
+    match selected {
         Some(option_id) => json!({
             "outcome": { "outcome": "selected", "optionId": option_id }
         }),
@@ -977,10 +976,13 @@ async fn handle_update(params: &Value, events: &EventSender) -> bool {
             .await;
         }
         "available_commands_update" => {
-            let commands = map_commands(update);
-            if !commands.is_empty() {
-                send(events, AgentEvent::AvailableCommands { commands }).await;
-            }
+            send(
+                events,
+                AgentEvent::AvailableCommands {
+                    commands: map_commands(update),
+                },
+            )
+            .await;
         }
         "usage_update" => {
             let tokens = update.get("used").and_then(Value::as_u64);
@@ -1001,8 +1003,7 @@ fn content_text(content: Option<&Value>) -> Option<String> {
         let joined: String = array
             .iter()
             .filter_map(|block| block.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("");
+            .collect();
         if !joined.is_empty() {
             return Some(joined);
         }
@@ -1037,22 +1038,25 @@ fn map_tool_call(update: &Value) -> ToolCall {
         .and_then(Value::as_str)
         .unwrap_or("tool")
         .to_owned();
-    let kind = update.get("kind").and_then(Value::as_str).unwrap_or("other");
-    let path = location_path(update);
+    let kind = update
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("other");
+    let path = location_path(update).or_else(|| input_string(update, "path"));
     match kind {
         "execute" => ToolCall::Exec {
             command: input_string(update, "command").unwrap_or_else(|| title.clone()),
         },
         "read" => ToolCall::ReadFile {
-            path: path.unwrap_or_default(),
+            path: path.unwrap_or_else(|| title.clone()),
         },
         "edit" => ToolCall::EditFile {
-            path: path.unwrap_or_default(),
+            path: path.unwrap_or_else(|| title.clone()),
             old_string: None,
             new_string: None,
         },
         "write" | "delete" | "move" => ToolCall::WriteFile {
-            path: path.unwrap_or_default(),
+            path: path.unwrap_or_else(|| title.clone()),
             content: None,
         },
         "search" => ToolCall::Search {
@@ -1149,13 +1153,22 @@ fn find_program(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
 }
 
 fn program_file_names(name: &str) -> Vec<String> {
-    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut names = vec![name.to_owned()];
     #[cfg(windows)]
     {
         names.push(format!("{name}.exe"));
         names.push(format!("{name}.cmd"));
         names.push(format!("{name}.bat"));
+    }
+    if name == "dsh-acp" {
+        let arch = std::env::consts::ARCH;
+        if cfg!(target_os = "macos") {
+            names.push(format!("dsh-acp-darwin-{arch}"));
+        } else if cfg!(target_os = "linux") {
+            names.push(format!("dsh-acp-linux-{arch}"));
+        } else if cfg!(all(windows, target_arch = "aarch64")) {
+            names.insert(0, "dsh-acp-windows-aarch64.exe".to_owned());
+        }
     }
     names
 }

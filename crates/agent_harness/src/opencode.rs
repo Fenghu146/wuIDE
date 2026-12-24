@@ -13,15 +13,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use futures::StreamExt;
 use futures::stream::BoxStream;
 use i18n::{n, t};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::{
-    AgentEvent, DoneStatus, ExternalSession, HarnessId, Model, PermissionMode, ReasoningLevel,
-    RunRequest, Skill, SkillRef, SlashCommand, SteeringMode, UserInputAnswer, UserInputQuestion,
+    AgentEvent, DoneStatus, EventSender, ExternalSession, HarnessId, Model, PermissionMode,
+    ReasoningLevel, RunRequest, Skill, SkillRef, SlashCommand, SteeringMode, UserInputQuestion,
+    new_message_id, rotate_message_id as rotate, send_event as send, send_final,
 };
 use crate::{Harness, HarnessError, RunControls};
 use discovery::{
@@ -241,19 +241,7 @@ fn permission_question(properties: &Value) -> UserInputQuestion {
             ),
         })
         .to_string();
-    UserInputQuestion {
-        id: uuid::Uuid::new_v4().to_string(),
-        header: crate::claude::PERMISSION_HEADER.into(),
-        question,
-        options: vec![
-            crate::claude::PERMISSION_ALLOW.into(),
-            crate::claude::PERMISSION_DENY.into(),
-        ],
-        multi_select: false,
-        prefill: None,
-        multiline: false,
-        accepts_typed_answer: false,
-    }
+    crate::permission_prompt(question)
 }
 
 fn plan_prompt(prompt: &str, skills: &[SkillRef], attachments: &[String]) -> (String, bool) {
@@ -596,7 +584,7 @@ impl Harness for OpencodeHarness {
         let permission = request.permission.for_harness(HarnessId::Opencode);
         let cwd = (!request.cwd.is_empty()).then(|| request.cwd.clone());
         let server = self.boot(cwd.as_deref())?;
-        let (event_tx, event_rx) = mpsc::channel::<Result<AgentEvent, HarnessError>>(256);
+        let (event_tx, events) = crate::event_stream();
         tokio::spawn(run_session(Session {
             server,
             event_tx,
@@ -608,22 +596,9 @@ impl Harness for OpencodeHarness {
             known_commands: None,
             initial_native_command_selected,
         }));
-        Ok(
-            futures::stream::unfold(event_rx, |mut receiver| async move {
-                receiver.recv().await.map(|event| (event, receiver))
-            })
-            .boxed(),
-        )
+        Ok(events)
     }
 }
-
-type EventSender = mpsc::Sender<Result<AgentEvent, HarnessError>>;
-
-type RequestInput = Box<
-    dyn Fn(Vec<UserInputQuestion>) -> tokio::sync::oneshot::Receiver<Vec<UserInputAnswer>>
-        + Send
-        + Sync,
->;
 
 type ServerBoot =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<Server, HarnessError>> + Send>>;
@@ -667,25 +642,6 @@ fn utf8_directory(cwd: &Path) -> Result<Option<&str>, HarnessError> {
     cwd.to_str()
         .map(Some)
         .ok_or_else(|| HarnessError::Protocol(n!("Project path is not UTF-8").into()))
-}
-
-fn new_message_id() -> String {
-    uuid::Uuid::new_v4().to_string()
-}
-
-fn rotate(id: &mut String) -> (String, String) {
-    let previous = std::mem::replace(id, new_message_id());
-    (previous, id.clone())
-}
-
-async fn send(event_tx: &EventSender, event: AgentEvent) -> bool {
-    event_tx.send(Ok(event)).await.is_ok()
-}
-
-async fn send_final(event_tx: &EventSender, event: AgentEvent) {
-    if !send(event_tx, event).await {
-        tracing::debug!(target: "agent_harness::opencode", "event receiver gone, dropping final event");
-    }
 }
 
 struct TurnState {
@@ -1898,7 +1854,7 @@ struct BusContext<'a> {
     server: &'a Server,
     dir: Option<&'a str>,
     event_tx: &'a EventSender,
-    request_input: &'a Arc<RequestInput>,
+    request_input: &'a Arc<crate::RequestInputFn>,
     permission: PermissionMode,
     generation: u64,
     failure_tx: &'a mpsc::UnboundedSender<TurnFailure>,
@@ -2342,12 +2298,7 @@ async fn handle_bus_event(context: BusContext<'_>) -> BusOutcome {
             tokio::spawn(async move {
                 // A dropped answer must deny, never allow.
                 let answers = answer.await.unwrap_or_default();
-                let allowed = answers.iter().any(|answer| {
-                    answer.question_id == question.id
-                        && answer.labels.iter().any(|label| {
-                            label.eq_ignore_ascii_case(crate::claude::PERMISSION_ALLOW)
-                        })
-                });
+                let allowed = crate::permission_granted(&question.id, &answers);
                 let reply = if allowed { "once" } else { "reject" };
                 answer_permission(
                     &server,
