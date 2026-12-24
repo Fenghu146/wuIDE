@@ -12,8 +12,8 @@
     "target": "ES2023",
     "lib": ["ES2023"],
     "module": "commonjs",
-    // `@types/node` ships inside crates/wu/resources/agents/node_modules, which
-    // TypeScript finds by walking up from this file; nothing is installed.
+    // The standalone check supplies its cache's pinned @types/node typeRoots;
+    // an IDE with the local runtime tree can also find its installed types.
     "types": ["node"],
     "resolveJsonModule": true,
     "noFallthroughCasesInSwitch": true,
