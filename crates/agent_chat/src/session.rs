@@ -1081,6 +1081,9 @@ struct ActiveRun {
     steering: tokio::sync::mpsc::Sender<SteerMessage>,
     interrupt: CancellationToken,
     permission: tokio::sync::watch::Sender<PermissionMode>,
+    /// Held while the turn runs; dropped when the turn ends, because a run
+    /// can stay open and idle after its last turn.
+    lease: Option<crate::checkpoint::RunLease>,
     _events: Task<()>,
 }
 
@@ -1884,6 +1887,7 @@ impl AgentSession {
         self.metadata
             .checkpoints
             .retain(|existing| existing.turn != turn);
+        let checkpoint_root = checkpoint.root.clone();
         self.metadata.checkpoints.push(checkpoint);
         self.metadata
             .checkpoints
@@ -1896,7 +1900,15 @@ impl AgentSession {
         if extra > 0 {
             self.metadata.checkpoints.drain(..extra);
         }
-        self.save_metadata(cx);
+        let oldest_turn = if self.metadata.checkpoints.len() == crate::checkpoint::MAX_CHECKPOINTS {
+            self.metadata.checkpoints.first().map(|checkpoint| checkpoint.turn)
+        } else {
+            None
+        };
+        self.save_metadata_and_prune_checkpoint(
+            oldest_turn.map(|turn| (self.checkpoint_store.clone(), checkpoint_root, turn)),
+            cx,
+        );
     }
 
     pub fn checkpoint_for_turn(&self, turn: usize) -> Option<crate::checkpoint::TurnCheckpoint> {
@@ -1922,11 +1934,13 @@ impl AgentSession {
         });
         cx.spawn(async move |this, cx| {
             let report = restore.await;
-            // Messages sent meanwhile waited in the queue. Send them now that
-            // the worktree is settled, so each turn still takes a checkpoint.
+            // A partial restore may have left a mixed worktree. Keep queued
+            // prompts available for the user to send manually after inspection.
             this.update(cx, |this, cx| {
                 this.restoring = false;
-                this.send_next_queued(cx);
+                if report.as_ref().is_ok_and(|report| report.failed.is_empty()) {
+                    this.send_next_queued(cx);
+                }
                 cx.notify();
             })
             .log_err();
@@ -1955,14 +1969,31 @@ impl AgentSession {
         let worktree = self.metadata.cwd.clone();
         let session_id = self.metadata.id.clone();
         let store = self.checkpoint_store.clone();
+        // A retained run with background work already owns a read lease. A
+        // second acquisition could deadlock behind a writer waiting for that
+        // very lease; keep the existing guard alive through capture.
+        let retained_lease = if steer.is_some() {
+            self.run.as_ref().and_then(|run| run.lease.clone())
+        } else {
+            None
+        };
         let capture = cx.background_spawn(async move {
-            crate::checkpoint::capture(&store, &worktree, &session_id, turn).await
+            // A restore in any chat of this worktree writes the same files, so
+            // the turn holds the worktree lease from before its checkpoint is
+            // taken until its run ends.
+            let lease = match retained_lease {
+                Some(lease) => lease,
+                None => crate::checkpoint::RunLease::acquire(&worktree).await,
+            };
+            let checkpoint =
+                crate::checkpoint::capture(&store, &worktree, &session_id, turn).await;
+            (lease, checkpoint)
         });
         self.start_generation += 1;
         let generation = self.start_generation;
         self.starting_run = true;
         cx.spawn(async move |this, cx| {
-            let checkpoint = capture.await;
+            let (lease, checkpoint) = capture.await;
             this.update(cx, |this, cx| {
                 if this.deleted || this.start_generation != generation {
                     // Stopped, replaced by a newer turn, or closed while the
@@ -1971,8 +2002,8 @@ impl AgentSession {
                 }
                 this.record_turn_checkpoint(turn, checkpoint, cx);
                 match steer {
-                    Some(steer) => this.steer_new_turn(prompt, steer, cx),
-                    None => this.begin_run(prompt, cx),
+                    Some(steer) => this.steer_new_turn(prompt, steer, lease, cx),
+                    None => this.begin_run(prompt, lease, cx),
                 }
             })
             .ok();
@@ -1982,12 +2013,31 @@ impl AgentSession {
 
     /// Sends the first message of a turn to a run that stayed open after its
     /// last turn. Only called after the turn's checkpoint is saved.
-    fn steer_new_turn(&mut self, prompt: Prompt, steer: SteerMessage, cx: &mut Context<Self>) {
+    fn steer_new_turn(
+        &mut self,
+        prompt: Prompt,
+        steer: SteerMessage,
+        lease: crate::checkpoint::RunLease,
+        cx: &mut Context<Self>,
+    ) {
         self.starting_run = false;
-        let sent = self
-            .run
-            .as_ref()
-            .is_some_and(|run| run.steering.try_send(steer).is_ok());
+        let mut lease = Some(lease);
+        let sent = if let Some(run) = &mut self.run {
+            // The open run takes the lease before the turn reaches it, so it
+            // cannot edit while a restore writes the worktree.
+            if let Some(lease) = lease.take() {
+                run.lease = Some(lease);
+            }
+            if run.steering.try_send(steer).is_ok() {
+                true
+            } else {
+                // The run closed: take the lease back for the new run.
+                lease = run.lease.take();
+                false
+            }
+        } else {
+            false
+        };
         if sent {
             self.turn_prompts = 1;
             self.turn_prompt_id = None;
@@ -1997,12 +2047,20 @@ impl AgentSession {
         // The run closed while the checkpoint was taken, so this message starts
         // a run of its own with the checkpoint just recorded.
         self.run = None;
-        self.begin_run(prompt, cx);
+        let Some(lease) = lease else {
+            return;
+        };
+        self.begin_run(prompt, lease, cx);
     }
 
     /// Starts the agent. Only [`AgentSession::start_run`] calls this, after the
     /// turn's checkpoint is saved.
-    fn begin_run(&mut self, prompt: Prompt, cx: &mut Context<Self>) {
+    fn begin_run(
+        &mut self,
+        prompt: Prompt,
+        lease: crate::checkpoint::RunLease,
+        cx: &mut Context<Self>,
+    ) {
         self.starting_run = false;
         self.snapshot_session_boundary(session_snapshots::SnapshotKind::BeforeSession, cx);
         self.restart_on_next_send = false;
@@ -2086,6 +2144,7 @@ impl AgentSession {
             request.mcp_servers = resolve_extension_mcp_servers(mcp_candidates).await;
             harness.run(request, controls).await
         });
+        let worktree = self.metadata.cwd.clone();
         let events = cx.spawn(async move |this, cx| {
             let stream = match run.await {
                 Ok(Ok(stream)) => stream,
@@ -2111,7 +2170,54 @@ impl AgentSession {
             while let Some(input) = inputs.next().await {
                 let update = match input {
                     RunInput::Event(Ok(event)) => {
-                        this.update(cx, |this, cx| this.apply_event(event, cx))
+                        // A run that stays open after its turn can work again
+                        // on a later event, so it takes the worktree lease
+                        // again before that event lands.
+                        let needs_lease = this
+                            .update(cx, |this, _| {
+                                this.run
+                                    .as_ref()
+                                    .is_some_and(|run| run.lease.is_none())
+                            })
+                            .unwrap_or(false);
+                        if needs_lease {
+                            let lease = crate::checkpoint::RunLease::acquire(&worktree).await;
+                            let kept = this
+                                .update(cx, |this, _| {
+                                    if let Some(run) = &mut this.run {
+                                        run.lease = Some(lease);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                })
+                                .unwrap_or(false);
+                            if !kept {
+                                return;
+                            }
+                        }
+                        let applied = this.update(cx, |this, cx| {
+                            this.apply_event(event, cx);
+                            this.working
+                                || !this.background_tasks.is_empty()
+                                || !this.known_tasks.is_empty()
+                        });
+                        match applied {
+                            Ok(working) => {
+                                // A turn that ended lets go of the lease; the
+                                // run can stay open and idle.
+                                if !working {
+                                    this.update(cx, |this, _| {
+                                        if let Some(run) = &mut this.run {
+                                            run.lease = None;
+                                        }
+                                    })
+                                    .log_err();
+                                }
+                                Ok(())
+                            }
+                            Err(error) => Err(error),
+                        }
                     }
                     RunInput::Event(Err(error)) => {
                         this.update(cx, |this, cx| this.push_notice(error.to_string(), true, cx))
@@ -2145,6 +2251,7 @@ impl AgentSession {
             steering: steering_tx,
             interrupt,
             permission: permission_tx,
+            lease: Some(lease),
             _events: events,
         });
         cx.notify();
@@ -2377,6 +2484,14 @@ impl AgentSession {
                 self.touch(cx);
                 if status == DoneStatus::Completed {
                     self.request_smart_title(false, cx);
+                }
+                // Hand the worktree back before a queued turn tries to take
+                // a fresh lease. A waiting restore gets to finish first.
+                if self.background_tasks.is_empty()
+                    && self.known_tasks.is_empty()
+                    && let Some(run) = &mut self.run
+                {
+                    run.lease = None;
                 }
                 if status != DoneStatus::Interrupted {
                     self.send_next_queued(cx);
@@ -2760,6 +2875,14 @@ impl AgentSession {
     }
 
     fn save_metadata(&mut self, cx: &mut Context<Self>) {
+        self.save_metadata_and_prune_checkpoint(None, cx);
+    }
+
+    fn save_metadata_and_prune_checkpoint(
+        &mut self,
+        checkpoint_prune: Option<(PathBuf, PathBuf, usize)>,
+        cx: &mut Context<Self>,
+    ) {
         if self.deleted {
             return;
         }
@@ -2770,10 +2893,17 @@ impl AgentSession {
         self.save_metadata_task = cx.background_spawn(async move {
             previous_save.await;
             let path = metadata_path(&directory, &metadata.id);
-            serde_json::to_vec_pretty(&metadata)
+            let saved = serde_json::to_vec_pretty(&metadata)
                 .map_err(anyhow::Error::from)
-                .and_then(|json| write_atomically(&path, &json))
-                .log_err();
+                .and_then(|json| write_atomically(&path, &json));
+            match saved {
+                Ok(()) => {
+                    if let Some((store, root, oldest_turn)) = checkpoint_prune {
+                        crate::checkpoint::prune_saved(&store, &root, &metadata.id, oldest_turn).await;
+                    }
+                }
+                Err(error) => log::error!("could not save chat metadata: {error:#}"),
+            }
         });
     }
 
