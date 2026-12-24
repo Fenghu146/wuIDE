@@ -3,37 +3,21 @@ updates:
   # The previous single group ("minor-and-patch") bundled 102 crates into one
   # pull request. Whenever it went red, the failure sat in the workspace-wide
   # clippy step and every other check was skipped. The groups below split the
-  # workspace by dependency type and by how risky the bump is.
+  # workspace by update risk. Cargo does not distinguish development from
+  # production dependencies for grouping.
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
     groups:
-      # Patch bumps of runtime dependencies: smallest risk, merged first.
-      cargo-production-patch:
-        dependency-type: "production"
+      # Group patches and minors separately; major bumps stay individual.
+      cargo-patch:
         update-types:
           - "patch"
-      # Minor bumps of runtime dependencies: may pull in behaviour changes.
-      cargo-production-minor:
-        dependency-type: "production"
+      cargo-minor:
         update-types:
           - "minor"
-      # Major bumps are kept in their own group so they never ride along with
-      # the routine patch/minor batches.
-      cargo-production-major:
-        dependency-type: "production"
-        update-types:
-          - "major"
-      # Build/test-only dependencies (dev-dependencies) change far less often
-      # and rarely affect the shipped binary.
-      cargo-development:
-        dependency-type: "development"
-        update-types:
-          - "patch"
-          - "minor"
-          - "major"
 
   # The bundled agent runtimes are npm packages; the lockfile lives next to the
   # runtime manifest (crates/wu/resources/agents/package-lock.json).

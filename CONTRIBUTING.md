@@ -28,7 +28,7 @@ The main checkout is shared and is used for merging, tagging and releasing. Do
 not edit files in it. Give yourself a worktree instead:
 
 ```sh
-git -C D:\wuIDE-main\wuIDE-main worktree add D:\wuIDE-main\<name> -b <branch> origin/main
+git -C "D:/wuIDE-main/wuIDE-main" worktree add "D:/wuIDE-main/my-worktree" -b my-branch origin/main
 ```
 
 Builds must not share a target directory. Set your own:
@@ -112,6 +112,7 @@ Every pull request against `main` triggers the `pr-checks` workflow:
 | Check | What it covers |
 | --- | --- |
 | `clippy, tests, translations` | `script/clippy` over the whole workspace, the translation strings check, and the unit tests of `markdown`, `agent_harness`, `agent_chat` and `repo_wiki`, plus the repository map MCP server tests. The MCP type check and the dependency audit run advisory inside this job. |
+| `crate tests` | Unit tests for 19 non-GUI crates; see [the CI test matrix](docs/ci-nightly-crate-tests.md). |
 | `rustfmt` | `cargo fmt --all --check`. This one is advisory today: the workspace is not formatted yet, so the job reports a warning instead of blocking the PR. It becomes a required check once the tree has been formatted. |
 | `runtime fetch proof` | Fetches the agent runtimes from the digest manifest and verifies the fetched tree. |
 
@@ -141,9 +142,9 @@ labels (`bug`, `enhancement`, `epic`, `documentation`, `dependencies`, `rust`,
   `crates/wu/resources/agents/package-lock.json`, and the runtime manifest next to
   it (`RUNTIMES.json`) is the single source of truth for versions and digests.
 - Dependabot covers `cargo`, `npm` and `github-actions`. The cargo updates are
-  split into four groups by dependency type and by how risky the bump is
-  (production patch / production minor / production major / development), so a
-  single routine batch no longer drags 100+ crates into one pull request.
+  grouped separately for patch and minor bumps, with major bumps kept
+  individual for review. Cargo does not distinguish development and production
+  dependencies for grouping.
 - Dependency advisories are checked with `script/dependency-audit` (cargo-deny,
   configured in `deny.toml`). The script skips itself when cargo-deny is not
   installed, and it reports without failing by default: the workspace still
