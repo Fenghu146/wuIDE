@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+# Dependency audit entry point.
+#
+# cargo-deny is not vendored and not installed by default, so this script
+# skips instead of failing when the tool is missing. Install it with:
+#
+#     cargo install cargo-deny --locked
+#
+# The configuration lives in deny.toml at the repository root.
+#
+# By default the audit reports its findings but exits 0: the workspace still
+# pulls in crates with published advisories, and a gate that is red from day
+# one gets ignored. Set WU_AUDIT_STRICT=1 to make findings fail the script.
+
+if ! command -v cargo-deny >/dev/null 2>&1; then
+    echo "cargo-deny is not installed; skipping the dependency audit."
+    echo "Install it with: cargo install cargo-deny --locked"
+    exit 0
+fi
+
+args=(--config deny.toml check --hide-inclusion-graph)
+
+if [[ "${WU_AUDIT_STRICT:-0}" == "1" ]]; then
+    exec cargo deny "${args[@]}" "$@"
+fi
+
+set +e
+cargo deny "${args[@]}" "$@"
+status=$?
+set -e
+
+if [[ "$status" -ne 0 ]]; then
+    echo "::warning::cargo-deny reported findings (exit $status). The audit is advisory until the current advisories and licences are triaged; set WU_AUDIT_STRICT=1 to fail on them."
+fi
+
+exit 0

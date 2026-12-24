@@ -4,7 +4,7 @@
   <img src="crates/wu/resources/app-icon.png" alt="WuIDE" width="128">
   <h1>WuIDE</h1>
   <p>A fast, native code editor with built-in coding agents.</p>
-  <p>Written in Rust. Batteries included.</p>
+  <p>Free, open source, and native. No WuIDE account; bring your own agents and API keys.</p>
   <p><a href="#download"><strong>Download</strong></a> · <a href="./FORK.md">What changed from upstream</a></p>
 </div>
 
@@ -12,18 +12,20 @@
 
 > **This is a personal fork.** It is built from [dstrml/wu](https://github.com/dstrml/wu), which is itself a fork of [Zed](https://github.com/zed-industries/zed). It has been modified: the product is renamed to **WuIDE**, the built-in agent list changed, and it ships its own bundled agent runtimes. See [FORK.md](./FORK.md) for the full list of changes. Releases here are built by this repository's CI from a tagged commit, and the corresponding source is this repository.
 
-WuIDE is a fast, native code editor written in Rust, with a clean, modern design and coding agents built in. It is a fork of Zed, but diverges heavily from it.
+WuIDE brings a native Rust editor and five coding-agent integrations into one workspace without requiring a separate editor account or subscription. Configure each agent with your own credentials or existing CLI account; provider usage may still incur charges.
 
 ## Features
 
-- ⚡ **Native and fast.** No Electron or webviews. Opens instantly and stays responsive on large views.
-- 🍃 **Lightweight.** A lower memory footprint than VS Code and Zed. See [benchmarks](./docs/memory-benchmark.md).
+- ⚡ **Native editing.** No Electron or webviews; built for responsive editing in Rust and GPUI.
+- 🍃 **Memory-focused.** Designed to keep native editor and agent overhead low. See [historical upstream comparisons and WuIDE CI measurements](./docs/memory-benchmark.md); these are not current-version cross-editor results.
 - 📈 **Tracked in CI.** Peak RSS and cold start are measured on demand and weekly; regressions warn without blocking merges. See the [advisory regression](./docs/memory-benchmark.md#ci-advisory-regression).
 - 👾 **Coding agents included.** Built-in support for Claude Code, Codex, OpenCode, DeepSeek, and Pi, each switchable in settings.
+- 🆚 **Compare agents.** Re-run a prompt with other configured agents and review their responses side by side.
+- 🎛️ **Context controls.** Compact a conversation manually or enable automatic compaction, with retained IDE context recorded in snapshots.
 - 🔎 **Project context for Pi.** The built-in Pi agent can read the repository map and diagnostics, and search the working tree including untracked files, through MCP tools.
 - 🧠 **Agents start on demand.** Each agent process is spawned for a turn and released when the turn ends, instead of staying resident.
 - ✨ **Beautiful by default.** Clean, modern look with a delightful UX.
-- 🤫 **No account.** Nothing to sign in to, and no analytics or crash reporting is built in.
+- 🤫 **No editor account.** WuIDE itself does not require sign-in or include analytics or crash reporting. Individual agents may require provider sign-in or credentials.
 
 ## Download
 

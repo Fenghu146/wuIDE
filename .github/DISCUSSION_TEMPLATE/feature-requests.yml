@@ -1,37 +1,24 @@
+# Discussions are disabled in this repository.
+#
+# The original feature-request discussion template was replaced by the Issue
+# template in .github/ISSUE_TEMPLATE/feature-request.yml, which carries the
+# same three questions (problem / proposal / alternatives) plus a scope field.
+#
+# This stub is kept on purpose: if Discussions are ever re-enabled, the
+# chooser shows a pointer instead of a dead form that would submit into a
+# disabled feature. Delete this file if Discussions are re-enabled with a
+# different workflow.
+
 body:
   - type: markdown
     attributes:
       value: |
-        # Feature Request
+        # Discussions are closed
 
-        Welcome! 👋
+        Feature requests for WuIDE now go through the issue tracker:
 
-        If you are interested in proposing a new feature, improvement, or change to Wu, you are in the right place.
+        **Open a feature request:** https://github.com/Fenghu146/wuIDE/issues/new?template=feature-request.yml
 
-        Use this template to suggest a new feature, improvement, or change.
-
-  - type: textarea
-    id: main
-    attributes:
-      label: Body
-      value: |
-        # What are you proposing?
-
-        Describe the feature, improvement, or change at a high level.
-
-        # Why does this matter?
-
-        What problem does this solve?
-
-        What becomes easier or possible?
-
-        # Are there any examples or context?
-
-        Screenshots, mockups, workflows, or examples from other tools.
-
-        # Possible approach
-
-        If you have ideas about how this could work, share them here.
-
-    validations:
-      required: true
+        Bugs still use the **Report a bug** template. Nothing is lost by using
+        the issue tracker: every request is triaged, labelled with a priority
+        and, where applicable, attached to a milestone.

@@ -18,10 +18,11 @@ const {
   mkdirSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   statSync,
   writeFileSync,
 } = require("node:fs");
-const { dirname, join, relative, resolve, sep } = require("node:path");
+const { dirname, isAbsolute, join, relative, resolve, sep } = require("node:path");
 const { createInterface } = require("node:readline");
 
 const SNAPSHOT_VERSION = 2;
@@ -1443,7 +1444,9 @@ function searchWorkingTree(projectRoot, searchRoot, query, limit) {
       } catch {
         continue;
       }
-      if (content.includes("\0")) continue;
+      // Most files do not contain the query. Avoid allocating a line array
+      // for them before checking whether a match is even possible.
+      if (content.includes("\0") || !content.includes(query)) continue;
       for (const [lineIndex, line] of content.split(/\r?\n/).entries()) {
         if (!line.includes(query)) continue;
         matches.push({ path: projectPath, line: lineIndex + 1, text: clipSearchLine(line) });
@@ -1457,6 +1460,12 @@ function searchWorkingTree(projectRoot, searchRoot, query, limit) {
     filesCapped,
     resultsCapped: matches.length >= limit,
   };
+}
+
+/** @param {string} root @param {string} candidate @returns {boolean} */
+function isWithinProject(root, candidate) {
+  const scoped = relative(root, candidate);
+  return scoped !== ".." && !scoped.startsWith(`..${sep}`) && !isAbsolute(scoped);
 }
 
 /**
@@ -1473,22 +1482,21 @@ function searchRoot(projectRoot, requested) {
   }
   const wanted = normalizePath(requested);
   const candidate = resolve(projectRoot, wanted);
-  const prefix = projectRoot.endsWith(sep) ? projectRoot : `${projectRoot}${sep}`;
-  const scoped = process.platform === "win32" ? candidate.toLowerCase() : candidate;
-  const base = process.platform === "win32" ? projectRoot.toLowerCase() : projectRoot;
-  const basePrefix = process.platform === "win32" ? prefix.toLowerCase() : prefix;
-  if (scoped !== base && !scoped.startsWith(basePrefix)) {
+  if (!isWithinProject(projectRoot, candidate)) {
     return { error: "`path` must be inside the project root." };
   }
-  /** @type {import("node:fs").Stats} */
-  let stats;
   try {
-    stats = statSync(candidate);
+    // Explicitly scoped paths may contain a symlink/junction. Check the actual
+    // destination before opening a directory outside the project's tree.
+    const actual = realpathSync(candidate);
+    if (!isWithinProject(projectRoot, actual)) {
+      return { error: "`path` must be inside the project root." };
+    }
+    if (!statSync(actual).isDirectory()) return { error: `\`${wanted}\` is not a directory.` };
+    return { root: actual };
   } catch {
     return { error: `\`${wanted}\` does not exist in the project.` };
   }
-  if (!stats.isDirectory()) return { error: `\`${wanted}\` is not a directory.` };
-  return { root: candidate };
 }
 
 /** @param {unknown} requested @returns {number} */
@@ -1702,7 +1710,7 @@ function callTool(name, args) {
     if (typeof query !== "string" || query.trim() === "") {
       return textResult("Pass a non-empty `query` to search for.");
     }
-    const projectRoot = process.cwd();
+    const projectRoot = realpathSync(process.cwd());
     const scoped = searchRoot(projectRoot, args.path);
     if ("error" in scoped) return textResult(scoped.error);
     const limit = clampSearchLimit(args.limit);

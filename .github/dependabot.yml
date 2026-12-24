@@ -1,15 +1,38 @@
 version: 2
 updates:
+  # The previous single group ("minor-and-patch") bundled 102 crates into one
+  # pull request. Whenever it went red, the failure sat in the workspace-wide
+  # clippy step and every other check was skipped. The groups below split the
+  # workspace by update risk. Cargo does not distinguish development from
+  # production dependencies for grouping.
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
     groups:
-      minor-and-patch:
+      # Group patches and minors separately; major bumps stay individual.
+      cargo-patch:
+        update-types:
+          - "patch"
+      cargo-minor:
+        update-types:
+          - "minor"
+
+  # The bundled agent runtimes are npm packages; the lockfile lives next to the
+  # runtime manifest (crates/wu/resources/agents/package-lock.json).
+  # Node 24.22.1 is the runtime version pinned in RUNTIMES.json.
+  - package-ecosystem: "npm"
+    directory: "/crates/wu/resources/agents"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 3
+    groups:
+      npm-minor-and-patch:
         update-types:
           - "minor"
           - "patch"
+
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:

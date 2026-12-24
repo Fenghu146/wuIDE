@@ -298,7 +298,11 @@ fn load(path: PathBuf, progress_tx: mpsc::UnboundedSender<Progress>) {
         scanning: true,
     };
     let mut visited = 0;
-    for entry in walkdir::WalkDir::new(&path).min_depth(1).into_iter() {
+    for entry in walkdir::WalkDir::new(&path)
+        .max_open(10)
+        .min_depth(1)
+        .into_iter()
+    {
         let Ok(entry) = entry else {
             continue;
         };

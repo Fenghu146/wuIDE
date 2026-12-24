@@ -1,0 +1,62 @@
+name: Feature request
+description: Propose a new feature, improvement, or change for WuIDE.
+title: "[Feature] "
+labels: "enhancement"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for proposing a change to WuIDE.
+
+        Discussions are disabled in this repository, so feature requests live here.
+        If you are reporting something that is already broken, please use the
+        **Report a bug** template instead.
+
+        A maintainer will triage this and label it with a priority
+        (`priority/p0` .. `priority/p3`) and, where applicable, a milestone.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem are you trying to solve?
+      description: |
+        Describe the user situation, not the solution. "I want X to happen" is a
+        solution; "when I do Y I end up having to do Z by hand" is the problem.
+      placeholder: |
+        When I ... , I end up having to ...
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you like to happen?
+      description: |
+        Describe the behavior you are asking for, in as much detail as is useful.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you have considered
+      description: |
+        Workarounds, existing settings, or other tools that already do this.
+        Not required, but it usually speeds the discussion up.
+    validations:
+      required: false
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope
+      description: |
+        Rough size of the change, if you have an opinion: small / medium / large,
+        and which part of the editor it touches.
+    validations:
+      required: false
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Contribution
+      options:
+        - label: I would be willing to implement this myself
+          required: false
+        - label: This relates to an existing issue (mention it in the description)
+          required: false

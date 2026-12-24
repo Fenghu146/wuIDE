@@ -1,6 +1,8 @@
 # yaml-language-server: $schema=https://www.schemastore.org/github-issue-config.json
 blank_issues_enabled: false
 contact_links:
+  # Discussions are disabled in this repository, so feature requests go through
+  # the issue template below instead of the upstream discussion board.
   - name: Feature request
-    url: https://github.com/dstrml/wu/discussions/new?category=feature-requests
-    about: To request a feature, open a new discussion under one of the appropriate categories.
+    url: https://github.com/Fenghu146/wuIDE/issues/new?template=feature-request.yml
+    about: To request a feature, open an issue with the feature request template.

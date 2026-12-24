@@ -365,6 +365,25 @@ mod tests {
     const JETBRAINS_MONO_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf");
 
     #[test]
+    fn parses_gzip_compressed_svg() -> Result<()> {
+        // Gzip-compressed <svg xmlns="http://www.w3.org/2000/svg" width="24" height="12"></svg>.
+        // usvg 0.49 made SVGZ decoding optional.
+        let svgz = [
+            31, 139, 8, 0, 0, 0, 0, 0, 2, 3, 179, 41, 46, 75, 87, 168, 200, 205, 201, 43, 182, 85,
+            202, 40, 41, 41, 176, 210, 215, 47, 47, 47, 215, 43, 55, 214, 203, 47, 74, 215, 55, 50,
+            48, 48, 208, 7, 170, 80, 82, 40, 207, 76, 41, 201, 176, 85, 50, 50, 81, 82, 200, 72,
+            205, 76, 207, 40, 177, 85, 50, 52, 82, 178, 179, 1, 201, 218, 1, 0, 82, 118, 164, 158,
+            69, 0, 0, 0,
+        ];
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let svg = renderer.parse_svg(&svgz)?;
+        let size = svg.0.size();
+        assert_eq!(size.width(), 24.0);
+        assert_eq!(size.height(), 12.0);
+        Ok(())
+    }
+
+    #[test]
     fn renders_parsed_svg_at_requested_size() -> Result<()> {
         let renderer = SvgRenderer::new(Arc::new(()));
         let svg = renderer.parse_svg(

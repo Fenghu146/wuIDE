@@ -37,7 +37,8 @@ can skip the fetch with `WU_USE_COMMITTED_RUNTIMES=1` (or
 The cache defaults to the system temp directory and can be moved with
 `WU_RUNTIME_CACHE_DIR`.
 
-`node.exe`, `node` and `node_modules/` are no longer committed. On a fresh
+`node.exe`, `node`, the six `dsh-acp` platform binaries, and `node_modules/`
+are not committed. On a fresh
 checkout, `script/verify-agent-runtimes` therefore reports them missing for
 every target until `script/fetch-agent-runtimes` has installed them. That is
 expected, not a digest failure.
@@ -73,10 +74,12 @@ npm ci
 
 1. Bump the version in `package.json` and run `npm ci` to refresh
    `node_modules` and the lockfile.
-2. Replace the `dsh-acp` binaries from the matching npm tarball.
+2. Verify the matching `dsh-acp` npm tarball and record its digest and the
+   digests of all platform members; do not commit the binaries.
 3. Update the table above, including the new version numbers.
 4. Update `RUNTIMES.json` with the new URLs and digests, then run
-   `node script/agent-runtimes.js verify` on a machine with the new tree.
+   `script/fetch-agent-runtimes --target <triple>` followed by
+   `script/verify-agent-runtimes --target <triple>` for each target.
    `node --test script/agent-runtimes.test.js` checks the verifier itself.
 5. Rebuild a bundle; `script/bundle-mac`, `script/bundle-linux` and
    `script/bundle-windows.ps1` all fail if a required runtime is missing.
