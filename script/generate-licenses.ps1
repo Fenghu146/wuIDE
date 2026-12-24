@@ -6,16 +6,6 @@ $CARGO_ABOUT_VERSION="0.8.2"
 $outputFile=$args[0] ? $args[0] : "$(Get-Location)/assets/licenses.md"
 $templateFile="script/licenses/template.md.hbs"
 
-New-Item -Path "$outputFile" -ItemType File -Value "" -Force
-
-@(
-    "# ###### THEME LICENSES ######\n"
-    Get-Content assets/themes/LICENSES
-    "\n# ###### ICON LICENSES ######\n"
-    Get-Content assets/icons/LICENSES
-    "\n# ###### CODE LICENSES ######\n"
-) | Add-Content -Path $outputFile
-
 $needsInstall = $false
 try {
     $versionOutput = cargo about --version
@@ -36,27 +26,16 @@ if ($needsInstall) {
 Write-Host "Generating cargo licenses"
 
 $licensesTimeoutSeconds = if ($env:LICENSES_TIMEOUT_SECONDS) { [int]$env:LICENSES_TIMEOUT_SECONDS } else { 1200 }
-$failFlag = $env:ALLOW_MISSING_LICENSES ? "--fail" : ""
-$args = @('about', 'generate', $failFlag, '-c', 'script/licenses/zed-licenses.toml', $templateFile, '-o', $outputFile) | Where-Object { $_ }
-# `cargo about` can stall with nothing printed at all (see the note in
-# script/generate-licenses). The bundlers fetch the crates first, so a stall here
-# is cargo-about itself; bound it, so that fails the bundle in 20 minutes rather
-# than hanging until the job timeout.
-Invoke-WithTimeout -Command (@('cargo') + $args) -TimeoutSeconds $licensesTimeoutSeconds -TimeoutMessage "licenses generation stalled; see the cargo about output above (killed after ${licensesTimeoutSeconds}s)"
-
-Write-Host "Applying replacements"
-$replacements = @{
-    '&quot;' = '"'
-    '&#x27;' = "'"
-    '&#x3D;' = '='
-    '&#x60;' = '`'
-    '&lt;'   = '<'
-    '&gt;'   = '>'
+# Match the Unix default: missing dependency licenses fail the build unless
+# a developer explicitly requests a non-distributable, incomplete report.
+$failFlag = if ([string]::IsNullOrEmpty($env:ALLOW_MISSING_LICENSES)) { "--fail" } else { "" }
+$cargoLicenseFile = [System.IO.Path]::GetTempFileName()
+try {
+    $licenseArgs = @('about', 'generate', '--locked', '--workspace', $failFlag, '-c', 'script/licenses/zed-licenses.toml', $templateFile, '-o', $cargoLicenseFile) | Where-Object { $_ }
+    Invoke-WithTimeout -Command (@('cargo') + $licenseArgs) -TimeoutSeconds $licensesTimeoutSeconds -TimeoutMessage "licenses generation stalled; see the cargo about output above (killed after ${licensesTimeoutSeconds}s)"
+    node "$PSScriptRoot/licenses/assemble-notices.js" $cargoLicenseFile $outputFile
+} finally {
+    Remove-Item -LiteralPath $cargoLicenseFile -Force
 }
-$content = Get-Content $outputFile
-foreach ($find in $replacements.keys) {
-    $content = $content -replace $find, $replacements[$find]
-}
-$content | Set-Content $outputFile
 
 Write-Host "generate-licenses completed. See $outputFile"

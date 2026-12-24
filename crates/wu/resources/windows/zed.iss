@@ -2,7 +2,7 @@
 AppId={#AppId}
 AppName={#AppDisplayName}
 AppVerName={#AppDisplayName}
-AppPublisher=Farshed
+AppPublisher=WuIDE contributors
 AppPublisherURL=https://github.com/Fenghu146/wuIDE
 AppSupportURL=https://github.com/Fenghu146/wuIDE/issues
 AppUpdatesURL=https://github.com/Fenghu146/wuIDE/releases
@@ -78,6 +78,8 @@ Source: "{#ResourcesDir}\bin\*"; DestDir: "{code:GetInstallDir}\bin"; Flags: ign
 Source: "{#ResourcesDir}\agents\*"; DestDir: "{code:GetInstallDir}\agents"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#ResourcesDir}\LICENSE.txt"; DestDir: "{code:GetInstallDir}"; Flags: ignoreversion
 Source: "{#ResourcesDir}\NOTICE"; DestDir: "{code:GetInstallDir}"; Flags: ignoreversion
+Source: "{#ResourcesDir}\licenses.md"; DestDir: "{code:GetInstallDir}"; Flags: ignoreversion
+Source: "{#ResourcesDir}\licenses\*"; DestDir: "{code:GetInstallDir}\third-party-licenses"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#ResourcesDir}\tools\*"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "{#ResourcesDir}\appx\*"; DestDir: "{app}\appx";  BeforeInstall: RemoveAppxPackage; AfterInstall: AddAppxPackage; Flags: ignoreversion; Check: IsWindows11OrLater
 #ifexist ResourcesDir + "\amd_ags_x64.dll"

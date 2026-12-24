@@ -32,17 +32,8 @@ fail_on_stderr() {
     return $rc
 }
 
-echo -n "" >"$OUTPUT_FILE"
-
-{
-    echo -e "# ###### THEME LICENSES ######\n"
-    cat assets/themes/LICENSES
-
-    echo -e "\n# ###### ICON LICENSES ######\n"
-    cat assets/icons/LICENSES
-
-    echo -e "\n# ###### CODE LICENSES ######\n"
-} >>"$OUTPUT_FILE"
+cargo_license_file=$(mktemp)
+trap 'rm -f "$cargo_license_file"' EXIT
 
 if ! cargo about --version | grep "cargo-about $CARGO_ABOUT_VERSION" &>/dev/null; then
     echo "Installing cargo-about@$CARGO_ABOUT_VERSION..."
@@ -56,18 +47,12 @@ if [ -z "${ALLOW_MISSING_LICENSES-}" ]; then FAIL_FLAG=--fail; else FAIL_FLAG=""
 if [ -z "${ALLOW_MISSING_LICENSES-}" ]; then WRAPPER=fail_on_stderr; else WRAPPER=""; fi
 set -x
 run_with_timeout "$licenses_timeout_seconds" "licenses generation stalled; see the cargo about output above (killed after ${licenses_timeout_seconds}s)" $WRAPPER cargo about generate \
+    --locked --workspace \
     $FAIL_FLAG \
     -c script/licenses/zed-licenses.toml \
-    "$TEMPLATE_FILE" >>"$OUTPUT_FILE"
+    "$TEMPLATE_FILE" >"$cargo_license_file"
 set +x
 
-sed -i.bak 's/&quot;/"/g' "$OUTPUT_FILE"
-sed -i.bak 's/&#x27;/'\''/g' "$OUTPUT_FILE" # The ` '\'' ` thing ends the string, appends a single quote, and re-opens the string
-sed -i.bak 's/&#x3D;/=/g' "$OUTPUT_FILE"
-sed -i.bak 's/&#x60;/`/g' "$OUTPUT_FILE"
-sed -i.bak 's/&lt;/</g' "$OUTPUT_FILE"
-sed -i.bak 's/&gt;/>/g' "$OUTPUT_FILE"
-
-rm -rf "${OUTPUT_FILE}.bak"
+node script/licenses/assemble-notices.js "$cargo_license_file" "$OUTPUT_FILE"
 
 echo "generate-licenses completed. See $OUTPUT_FILE"

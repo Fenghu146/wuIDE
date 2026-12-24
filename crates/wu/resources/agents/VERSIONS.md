@@ -83,3 +83,17 @@ npm ci
    `node --test script/agent-runtimes.test.js` checks the verifier itself.
 5. Rebuild a bundle; `script/bundle-mac`, `script/bundle-linux` and
    `script/bundle-windows.ps1` all fail if a required runtime is missing.
+
+## License notices
+
+The DSH 0.5.0 npm archive's per-platform release metadata identifies source
+commit [c69482df](https://github.com/BrokkAi/dsh-acp/tree/c69482dfb668ab6afaa50676d8e28414cad1b901).
+Its Cargo.lock SHA-256 is
+`0b36e107c531e33d430a008b9a7b1ee7530c1950ef6105be3b0a0c58b17a15b1`.
+The dependency report was generated with cargo-about 0.8.2, fail-on-missing,
+locked resolution, and the six GNU Linux, macOS and Windows target triples.
+The supplemental file retains source-shipped notices not represented by the
+grouped license report. On upgrade, refresh both files from the exact source
+commit, retain original copyright and license texts, and verify all six target
+graphs. The supplemental npm notice documents package roots with missing
+license files in the 126-package locked install. Re-audit this set on upgrade.
