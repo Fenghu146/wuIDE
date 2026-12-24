@@ -67,7 +67,7 @@
 
 ## 6. 打包
 
-- `script/bundle-windows.ps1`：把 `crates/wu/resources/agents/*.exe`、`node_modules/` 与 `licenses/` 复制进安装包；`crates/wu/resources/windows/zed.iss` 增加 `agents\*`、`LICENSE.txt`、`NOTICE` 条目。
+- `script/bundle-windows.ps1`：把 `crates/wu/resources/agents/` 中对应架构的 `node.exe`、`dsh-acp`、`node_modules/` 与 `licenses/` 复制进安装包；`crates/wu/resources/windows/zed.iss` 增加 `agents\*`、`LICENSE.txt`、`NOTICE` 条目。
 - `script/bundle-mac`：把对应架构的 `dsh-acp-darwin-*` 复制到 `Contents/Resources/agents/dsh-acp`。
 - `script/bundle-linux`：把 `dsh-acp-linux-*` 复制到 `libexec/agents/dsh-acp`，并带上 `node` 与 `node_modules/`。
 - `script/fetch-node`：手动下载固定版本（当前 `24.22.1`）的官方 Node 并按 `SHASUMS256.txt` 校验的工具，可用于修复本地运行时树；打包脚本现在默认由 `script/fetch-agent-runtimes` 统一获取 Node，不再调用它。
@@ -103,8 +103,8 @@
 
 ## 已知限制
 
-- **内置运行时不再入库**：Node（`node.exe` / `node`，当前 24.22.1）与 `node_modules/` 都由打包脚本按 `RUNTIMES.json` 下载、校验后放入 `crates/wu/resources/agents/`，三者都在 `.gitignore` 中；打包机默认需要访问 `nodejs.org` 与 npm registry。离线构建只有在本地已有完整文件、且设置 `WU_USE_COMMITTED_RUNTIMES=1` 或 `WU_FETCH_RUNTIMES=0` 时才能跳过下载；缺少 `node`、`dsh-acp` 或 `node_modules` 时打包脚本仍直接失败，不会发出缺少智能体的包。
-- **新克隆不再自带运行时**：`node_modules/` 与 `node.exe` 已从 git 删除（约 16,190 个文件、90MB），新克隆从此变小。源码检出首次使用内置智能体前，需先运行 `script/fetch-agent-runtimes`；直接跑打包脚本时它们默认会先抓取并校验，无须手动执行。离线跳过开关只在本地已有文件时有效。
+- **内置运行时不再入库**：Node（`node.exe` / `node`，当前 24.22.1）、`dsh-acp` 六平台原生二进制与 `node_modules/` 都由打包脚本按 `RUNTIMES.json` 下载、校验后放入 `crates/wu/resources/agents/`，并在 `.gitignore` 中排除；打包机默认需要访问 `nodejs.org` 与 npm registry。离线构建只有在本地已有完整文件、且设置 `WU_USE_COMMITTED_RUNTIMES=1` 或 `WU_FETCH_RUNTIMES=0` 时才能跳过下载；缺少 `node`、`dsh-acp` 或 `node_modules` 时打包脚本仍直接失败，不会发出缺少智能体的包。
+- **新克隆不再自带运行时**：`node_modules/` 与 `node.exe` 已从 git 删除（约 16,190 个文件、90MB）；六个 `dsh-acp` 预编译二进制也不再入库（额外减少 89,155,360 字节的检出文件）。源码检出首次使用内置智能体前，需先运行 `script/fetch-agent-runtimes`；直接跑打包脚本时它们默认会先抓取并校验，无须手动执行。离线跳过开关只在本地已有文件时有效。
 - **不重写历史（本轮决定）**：现有克隆仍带着旧提交里的运行时，体积不会自动变小。刻意不改写历史，以免作废现有克隆和 `sync/*` 标签；若将来要清理旧对象，只能在各方协调好的独立操作中重写并重新打标签。
 - **DeepSeek** 的 API 密钥可在「设置 → 智能体」里填入，保存到操作系统的钥匙串（macOS Keychain、Windows 凭据管理器、Linux Secret Service），条目地址为 `https://api.deepseek.com`，账户名为 `deepseek`，不再写进设置文件。设置文件里如果还有明文 `agent_chat.deepseek_api_key`（旧版本留下或手动编辑的），应用启动时把它迁移到钥匙串，写入成功后从文件删除；写入失败则保留明文并在日志里告警，密钥仍可继续使用。也继续支持 `DEEPSEEK_API_KEY` 环境变量与 `dsh-acp --api-key` 命令行参数。优先级为钥匙串 > 设置文件旧明文 > 环境变量 > 命令行参数；新对话菜单会在缺少密钥时标注 DeepSeek 未就绪。
 - 若本机没有 Pi 配置，首次启动无法导入模型/凭据，需要在终端执行一次 `pi` 登录/配置，或用 cc-switch 写入一份。首次导入之后沙盒副本就是唯一来源：cc-switch 的后续切换不会自动生效，需要在「设置 → 智能体」点「从全局配置重新同步 Pi」手动拉取。

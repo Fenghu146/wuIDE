@@ -15,6 +15,7 @@ const {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } = require("node:fs");
 const { tmpdir } = require("node:os");
@@ -584,4 +585,37 @@ test("search rejects an empty query and a path outside the project", () => {
     searchText({ query: "bubbleSort", path: "search-fixture/untracked.cpp" }),
     /is not a directory/,
   );
+});
+
+
+test("search keeps exact CRLF line numbers and a final line without a newline", () => {
+  const directory = join(searchFixture, "line-endings");
+  mkdirSync(directory);
+  writeFileSync(join(directory, "sample.txt"), "first\r\nneedle\r\nthird\r\nneedle");
+  const text = searchText({ query: "needle", path: "search-fixture/line-endings" });
+  assert.match(text, /- line 2: needle\n- line 4: needle/);
+  assert.doesNotMatch(text, /- line 1:/);
+});
+
+test("search rejects a scoped directory link outside the project", (t) => {
+  const outside = mkdtempSync(join(tmpdir(), "wu-repo-map-external-"));
+  const link = join(workdir, "external");
+  try {
+    writeFileSync(join(outside, "sentinel.txt"), "must-not-be-searched\n");
+    try {
+      symlinkSync(outside, link, "junction");
+    } catch (error) {
+      // Windows can deny permission to create links on some test runners.
+      if (process.platform === "win32") {
+        t.skip("Directory links are not available in this environment.");
+        return;
+      }
+      throw error;
+    }
+    assert.match(searchText({ query: "must-not-be-searched", path: "external" }),
+      /`path` must be inside the project root/);
+  } finally {
+    rmSync(link, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
 });
