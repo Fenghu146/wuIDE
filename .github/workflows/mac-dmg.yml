@@ -20,7 +20,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 300
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust toolchain
         run: rustup show
       # 实验装置：先在手动触发的 workflow 里量 rust-cache 的命中率，确认值得再
