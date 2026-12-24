@@ -7,12 +7,12 @@
 | 项目 | 值 |
 | --- | --- |
 | 上次合并的上游基线 | `41b71ce4`（2026-11-11，上游 `Bump to 1.2.2`） |
-| 上游现状（2026-12-11 检查） | `main` 已到 `6277fa1e`（`Bump to 1.8.0`），自上次合并后有大量新 commit，尚未跟进 |
-| 本分叉版本 | 1.5.2（2026-12-11） |
+| 上游现状（2026-12-24 检查） | `main` 已到 `9749003`（`Fix input method reset on X11`，位于 1.8.1 之后）；尚未整体同步 |
+| 本分叉版本 | 以 `crates/wu/Cargo.toml` 和发行 tag 为准 |
 | 同步标记 | `sync/upstream-41b71ce4`（上一次是 `sync/upstream-12c1985`） |
 | `upstream` remote | 已配置（2026-11-12） |
 
-最近一次合并：2026-11-12，把上游 9 个 commit 合入，冲突 4 个文件。此后没有再合并上游；下一次跟进跨度较大（上游 1.2.2 → 1.8.0），应单独排期，先跑 `script/sync-upstream --fetch` 看冲突面，不要顺手合并。
+最近一次合并：2026-11-12，把上游 9 个 commit 合入，冲突 4 个文件。此后没有整体合并上游，但已选择性移植部分修复；下一次整体跟进跨度较大（上游 1.2.2 → 1.8.1 后），应单独排期，先跑 `script/sync-upstream --fetch` 看冲突面，不要顺手合并。
 
 查看实时状态：
 
@@ -20,6 +20,11 @@
 script/sync-upstream          # 汇总 + 上游缺失的 commit + 冲突高发文件
 script/sync-upstream --fetch  # 先 fetch 再汇总
 ```
+
+## 选择性移植（不改变同步基线）
+
+- 2026-12-11：已移植 `0ff23c8d`、`f1a8f512`、`cb775634`、`4b202fe0`（Windows PATH、Node shim、安装路径及 sshfs-win 修复）；见 [#45 的评估记录](https://github.com/Fenghu146/wuIDE/issues/45#issuecomment-7625127974)。
+- 2026-12-24：移植 [`b486619`](https://github.com/dstrml/wu/commit/b486619d738d69d5bb86739679a1d84940ebe679)（Wu/WuIDE 配置文件识别为 JSONC，保留 Zed 兼容路径）、[`cd394f3`](https://github.com/dstrml/wu/commit/cd394f32e7eabe906175f89e959b6256092ac359)（仅 Linux/Windows 终端上下文透传 Ctrl+S/Ctrl+T）、[`5e60888`](https://github.com/dstrml/wu/commit/5e60888f5b6fffed821ce3d2c152351c46240129)（文件夹大小后台扫描仅发布最终统计，保留取消和错误处理）。这不是完整同步，不更新 `sync/upstream-41b71ce4` 标记。
 
 ## 一次性配置
 
@@ -222,7 +227,7 @@ fn agent_logo(kind: AgentKind) -> IconName {
 
 ## 版本号
 
-本分叉的版本号（`crates/wu/Cargo.toml`）目前是 `1.5.2`，上游是 `1.8.0`（2026-12-11）。两条线互不对应，所以**不要用版本号判断谁新**——用上面的 `script/sync-upstream` 和 `sync/*` 标记。
+本分叉的版本号见 `crates/wu/Cargo.toml`，上游最新发行标签为 `v1.8.1`（2026-12-24 检查）。两条线互不对应，所以**不要用版本号判断谁新**——用上面的 `script/sync-upstream` 和 `sync/*` 标记。
 
 版本号也**不能**加 build metadata（`1.5.2+wu.1`）：Windows 安装器的 `VersionInfoVersion` 要求纯数字 `x.y.z.w`，加了会让打包失败。要区分分叉，用 git tag 而不是 crate 版本。
 
