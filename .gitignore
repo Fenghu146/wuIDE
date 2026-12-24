@@ -63,3 +63,9 @@ xcuserdata/
 crates/wu/resources/agents/node
 crates/wu/resources/agents/node.exe
 crates/wu/resources/agents/node_modules/
+crates/wu/resources/agents/dsh-acp.exe
+crates/wu/resources/agents/dsh-acp-windows-aarch64.exe
+crates/wu/resources/agents/dsh-acp-darwin-aarch64
+crates/wu/resources/agents/dsh-acp-darwin-x86_64
+crates/wu/resources/agents/dsh-acp-linux-aarch64
+crates/wu/resources/agents/dsh-acp-linux-x86_64
