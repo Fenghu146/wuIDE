@@ -33,6 +33,16 @@ jobs:
         run: echo stable > crates/wu/RELEASE_CHANNEL
         shell: bash
 
+      # Keep runtime discovery comparable to a packaged Windows install, even
+      # though the benchmark exercises only native editor operations.
+      - name: Fetch and verify bundled agent runtimes
+        shell: pwsh
+        run: |
+          node script/agent-runtimes.js fetch --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node script/agent-runtimes.js verify --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Build the editor
         shell: pwsh
         run: |
