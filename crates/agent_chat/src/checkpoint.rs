@@ -146,6 +146,12 @@ pub async fn restore(store: &Path, checkpoint: &TurnCheckpoint) -> Result<Restor
             Ok(report)
         }
         Ok(report) => {
+            for (path, reason) in &report.failed {
+                log::warn!(
+                    "checkpoint restore could not remove {}: {reason}",
+                    path.display()
+                );
+            }
             log::warn!(
                 "partially restored checkpoint; recovery snapshot: {}",
                 recovery.manifest.display()
