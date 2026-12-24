@@ -1,6 +1,6 @@
-use futures::StreamExt as _;
 use super::acp_pi::*;
 use super::*;
+use futures::StreamExt as _;
 use std::ffi::{OsStr, OsString};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -554,6 +554,65 @@ fn pi_an_explicit_resync_refreshes_edited_copies() {
     )
     .unwrap();
     assert_eq!(settings["defaultModel"], "m3");
+}
+
+#[test]
+fn unchanged_pi_addendum_is_not_rewritten_on_launch() {
+    let directory = tempfile::tempdir().unwrap();
+    write_pi_addendum(directory.path());
+    let path = pi_addendum_path(directory.path());
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+        .unwrap();
+    let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+    write_pi_addendum(directory.path());
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        before
+    );
+}
+
+#[test]
+fn pi_resync_with_invalid_global_config_keeps_all_working_copies() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("global");
+    let agent_dir = directory.path().join("sandbox");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    write_global_pi_config(&source);
+    mirror_pi_config(&source, &agent_dir);
+
+    let files: Vec<_> = [
+        "auth.json",
+        "models.json",
+        "models-store.json",
+        "settings.json",
+    ]
+    .into_iter()
+    .flat_map(|name| {
+        let copy = agent_dir.join(name);
+        [mirror_record_path(&copy), copy]
+    })
+    .map(|path| {
+        let bytes = std::fs::read(&path).unwrap();
+        (path, bytes)
+    })
+    .collect();
+    std::fs::write(source.join("auth.json"), r#"{"new":{"apiKey":"changed"}}"#).unwrap();
+    for name in [
+        "settings.json",
+        "models.json",
+        "models-store.json",
+        "auth.json",
+    ] {
+        let invalid = source.join(name);
+        let valid_bytes = std::fs::read(&invalid).unwrap();
+        std::fs::write(&invalid, b"{ malformed").unwrap();
+        assert!(force_mirror_pi_config(&source, &agent_dir).is_err());
+        for (path, bytes) in &files {
+            assert_eq!(&std::fs::read(path).unwrap(), bytes);
+        }
+        std::fs::write(invalid, valid_bytes).unwrap();
+    }
 }
 
 #[cfg(unix)]
