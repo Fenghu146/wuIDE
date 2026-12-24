@@ -16,6 +16,7 @@ All notable user-facing changes to Wu are listed here, newest first.
 **Fixes**
 
 - A file restore now waits for running turns and other restores in the same worktree, and refuses a checkpoint saved in another repository or worktree that took over the same path (#64)
+- File restores save a recovery snapshot before overwriting or deleting files and keep it when a restore is interrupted (the recovery manifest under the checkpoint store is logged). Older checkpoints without checkout identity and paths blocked by directory or symlink conflicts are refused rather than overwritten.
 - Normalize `PATH` casing from the CLI environment on Windows, so extensions work when a shell reports `path` or `Path`
 - Resolve version-managed Node shims to the real executable before starting language servers
 - Escape apostrophes in Windows install paths before passing them to PowerShell during setup
