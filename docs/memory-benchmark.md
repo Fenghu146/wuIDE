@@ -1,4 +1,6 @@
-# Wu vs. Zed vs. VS Code: memory benchmarks
+# Memory benchmarks: historical upstream comparison and WuIDE CI
+
+The comparison below is historical upstream Wu 1.0.10 data, not a benchmark of the current WuIDE release. For this fork, see the separately measured [CI advisory regression](#ci-advisory-regression).
 
 Wu used less settled process memory than Zed and VS Code in every measured stage of this comparison:
 
@@ -61,17 +63,19 @@ The [workflow](../.github/workflows/memory-regression.yml) turns cold start and 
 
 - Fixture: commit `c0cf179d92d79a2f5e49cde52fe311c776642da9` of this repository, the four source files used above, and a generated 200,000-line `benchmark-large.log` (21.9 MiB).
 - Operations, in order: **open** `crates/rope/src/rope.rs`, **search** for `pub struct Rope`, **scroll** `crates/editor/src/editor.rs`, then **large file** (open the log, search `request=123456` and page through it).
-- Each run uses a fresh `--user-data-dir`; automatic updates, telemetry and language servers are disabled. Cold start is `starting wu version` → `Rendered first frame`. Peak RSS is the largest sampled process-tree working set during the sequence.
+- Each run uses a fresh `--user-data-dir`; automatic updates, telemetry and language servers are disabled. Reported cold start is median wall-clock time from launching the executable until the script observes `Rendered first frame` in the log; the log-only `starting wu version` → `Rendered first frame` interval is recorded separately. Peak RSS is the largest sampled process-tree working set during the sequence, not Linux PSS.
 
 ### Results and warning thresholds
 
-| Metric | Baseline on this page | Warning threshold |
+The last recorded pre-release WuIDE baseline below comes from the [2026-12-21 scheduled CI run](https://github.com/Fenghu146/wuIDE/actions/runs/50810503131), commit `5f7fdd2208502b33c87b4ad87f46279b8dd96b66`. Its raw `memory-regression.json` artifact reports three GUI launches on Windows Server 2022 (AMD64), with the pinned workload above. These values describe that commit and runner only, not version 1.6 or a comparative memory claim; repeat the benchmark on the release commit before reporting new figures.
+
+| Metric | Historical comparison / recorded CI baseline | Warning threshold |
 | --- | ---: | ---: |
 | Settled idle PSS | 382.5 MiB | — |
 | Search PSS | 582.9 MiB | — |
 | Large-file PSS | 832.7 MiB | — |
-| CI cold start (median) | not yet recorded | 8 s |
-| CI peak RSS (largest sample) | not yet recorded | 900 MiB |
+| CI cold start (median) | 0.210 s (2026-12-21, 3 runs) | 8 s |
+| CI peak RSS (largest sample) | 146.9 MiB (2026-12-21, 3 runs) | 900 MiB |
 
 The limits are deliberately loose so a runner's normal variance does not produce noise. The comparison numbers are Linux PSS under software rendering; the CI job reports the Windows process-tree working set, so they are context rather than a directly comparable threshold. Each run writes its measured values to the job summary and to an uploaded `memory-regression.json` artifact; CI does not rewrite this file.
 
