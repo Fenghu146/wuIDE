@@ -18,13 +18,15 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
+  # Public key only. Private signing material must never reach CI.
+  WU_UPDATE_PUBLIC_KEY: ${{ vars.WU_UPDATE_PUBLIC_KEY }}
 jobs:
   check_version:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - name: Check that the tag matches the crate version
-        if: github.event_name == 'push'
+        if: startsWith(github.ref, 'refs/tags/')
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/wu/Cargo.toml | head -1)
           if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
@@ -32,8 +34,19 @@ jobs:
             exit 1
           fi
       - name: Check that the changelog has entries for this version
-        if: github.event_name == 'push'
+        if: startsWith(github.ref, 'refs/tags/')
         run: script/changelog-section "${GITHUB_REF_NAME#v}" >/dev/null
+      - name: Validate update signing configuration
+        run: |
+          if [ -n "$WU_UPDATE_PUBLIC_KEY" ] && ! [[ "$WU_UPDATE_PUBLIC_KEY" =~ ^[[:xdigit:]]{64}$ ]]; then
+            echo "WU_UPDATE_PUBLIC_KEY must contain a 32-byte Ed25519 public key in hex."
+            exit 1
+          fi
+          if [ -z "$WU_UPDATE_PUBLIC_KEY" ]; then
+            echo "::warning::No update trust root configured; releases remain unauthenticated."
+          fi
+      - name: Test release tooling
+        run: node --test script/check-size-budget.test.js script/sign-update-manifest.test.js
 
   # B2b: every bundle used to `cargo install cargo-about` itself (2-3.7 minutes)
   # before it could generate licenses.md. Compile it once per platform here and
@@ -303,12 +316,17 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [bundle_mac, bundle_linux, bundle_windows, remote_server]
+    needs: [bundle_mac, bundle_linux, bundle_windows, remote_server, release_remote_server]
     # Every job that uploads an asset gates the release. Publishing while one of
     # them failed ships a release that silently misses that asset, which is worse
     # than no release at all, so keep this list in sync with the upload steps
     # above. `always()` makes the job evaluate this instead of being skipped
     # because a dependency failed, so the run still reports the failure.
+    #
+    # The remote server release is published first, because a client of this
+    # version downloads the remote server from the release of its own. The
+    # first step below turns a missing remote server release/draft into a failed
+    # run instead of an IDE release whose remote server does not exist.
     if: always() && needs.bundle_mac.result == 'success' && needs.bundle_linux.result == 'success' && needs.bundle_windows.result == 'success' && needs.remote_server.result == 'success'
     runs-on: ubuntu-24.04
     # Only the publishing job needs to write; the build jobs above it run
@@ -320,7 +338,18 @@ jobs:
       # and even with it off the job publishes only from a tag ref, so building a
       # branch can never create a release or a tag.
       PUBLISH: ${{ (github.event_name == 'push' || startsWith(github.ref, 'refs/tags/')) && inputs.skip_release != true }}
+      # script/size-budget.json controls both release jobs' budget mode.
     steps:
+      # The two releases belong together: the remote server of a version lives
+      # in the release of its own, and a client of that version downloads it
+      # from there. Publishing only one of the two leaves the other without a
+      # partner, so the remote server release is published first and this job
+      # fails when it is missing.
+      - name: Fail when the remote server release was not prepared
+        if: needs.release_remote_server.result != 'success'
+        run: |
+          echo "The remote server release or draft was not prepared, so the IDE release is not created either."
+          exit 1
       - uses: actions/checkout@v7
       - name: Fetch tags for the changelog link
         run: git fetch --quiet --tags --force --depth=1 origin
@@ -328,16 +357,27 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
-      - name: Keep debug symbols out of the release assets
-        run: find artifacts -name '*.dSYM.zip' -delete
+      # The remote server assets are published in a release of their own, and
+      # the debug symbols never were part of a release, so both are removed
+      # before the assets are listed and published.
+      - name: Keep the debug symbols and the remote server assets out of the release
+        run: |
+          find artifacts -name '*.dSYM.zip' -delete
+          find artifacts -name 'wu-remote-server-*.gz' -delete
       - name: List the assets that would be published
         run: find artifacts -type f -printf '%10s  %p\n' | sort -k2
+      - name: Check the assets against the size budget
+        run: node script/check-size-budget.js main artifacts
       - name: Write the release body
         if: env.PUBLISH == 'true'
         run: |
           {
             cat .github/release/body.md
             echo
+            if [ -z "$WU_UPDATE_PUBLIC_KEY" ]; then
+              echo "**Update trust:** This release has no offline-signed update manifest."
+              echo
+            fi
             echo "## What's new"
             echo
             script/changelog-section "${GITHUB_REF_NAME#v}"
@@ -352,5 +392,67 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: WuIDE ${{ github.ref_name }}
+          # A configured trust root requires offline signing before publication.
+          draft: ${{ env.WU_UPDATE_PUBLIC_KEY != '' }}
           body_path: release-body.md
           files: artifacts/**
+
+  # The remote server ships in a release of its own. A WuIDE client that
+  # connects to a machine over SSH or WSL downloads the server binary from the
+  # release that belongs to the IDE version it runs, so the IDE release does
+  # not have to carry the server binaries. This job runs before the release
+  # job, so the remote server of a version exists before the IDE of that
+  # version is published.
+  release_remote_server:
+    needs: [check_version, remote_server]
+    if: always() && needs.check_version.result == 'success' && needs.remote_server.result == 'success'
+    runs-on: ubuntu-24.04
+    # Only the publishing job needs to write; the build job above it runs
+    # third-party code and must not hold a token that can create releases.
+    permissions:
+      contents: write
+    env:
+      # A `workflow_dispatch` run is a dry run, see the release job above.
+      PUBLISH: ${{ (github.event_name == 'push' || startsWith(github.ref, 'refs/tags/')) && inputs.skip_release != true }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts-remote-server
+          pattern: remote-server-*
+          merge-multiple: true
+      - name: List the remote server assets that would be published
+        run: find artifacts-remote-server -type f -printf '%10s  %p\n' | sort -k2
+      - name: Check the remote server assets against the size budget
+        run: node script/check-size-budget.js remote-server artifacts-remote-server
+      - name: Write the remote server release body
+        if: env.PUBLISH == 'true'
+        run: |
+          {
+            cat .github/release/remote-server-body.md
+            echo
+            if [ -z "$WU_UPDATE_PUBLIC_KEY" ]; then
+              echo "**Update trust:** This release has no offline-signed update manifest."
+              echo
+            fi
+            echo "This release belongs to the IDE release \`WuIDE ${GITHUB_REF_NAME}\`, which carries the editor itself."
+          } > remote-server-body.md
+      - name: Create the remote server release
+        if: env.PUBLISH == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: WuIDE Remote Server ${{ github.ref_name }}
+          draft: ${{ env.WU_UPDATE_PUBLIC_KEY != '' }}
+          target_commitish: ${{ github.sha }}
+          # The tag does not start with a "v", so publishing it does not start
+          # another run of this workflow, which triggers on "v*" tags.
+          tag_name: remote-server-${{ github.ref_name }}
+          body_path: remote-server-body.md
+          # The IDE release stays the latest release of the repository: the
+          # clients that look for the IDE assets ask the API for the latest
+          # release. The IDE release is published after this one, so it is the
+          # latest release by date as well; this keeps it that way whatever
+          # order the two jobs finish in.
+          make_latest: false
+          fail_on_unmatched_files: true
+          files: artifacts-remote-server/**

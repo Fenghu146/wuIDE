@@ -42,6 +42,12 @@ jobs:
       - name: Agent harness unit tests
         run: cargo test -p agent_harness --lib
 
+      - name: Auto updater and remote release trust tests
+        run: cargo test -p auto_update --lib
+
+      - name: Release tooling tests
+        run: node --test script/check-size-budget.test.js script/sign-update-manifest.test.js
+
       # The fork's own crates: without these steps their tests only run
       # when someone remembers to run them locally, so cross-test state
       # leaks (shared fallback database) stayed invisible in CI.
