@@ -75,14 +75,133 @@ pub struct SteerMessage {
     pub skills: Vec<SkillRef>,
 }
 
+pub type RequestInputFn =
+    Box<dyn Fn(Vec<UserInputQuestion>) -> oneshot::Receiver<Vec<UserInputAnswer>> + Send + Sync>;
+
 pub struct RunControls {
-    pub request_input: Box<
-        dyn Fn(Vec<UserInputQuestion>) -> oneshot::Receiver<Vec<UserInputAnswer>> + Send + Sync,
-    >,
+    pub request_input: RequestInputFn,
     pub steering: mpsc::Receiver<SteerMessage>,
     pub interrupt: CancellationToken,
     /// Permission mode changes made while the run is going.
     pub permission: watch::Receiver<PermissionMode>,
+}
+
+pub(crate) type EventSender = mpsc::Sender<Result<AgentEvent, HarnessError>>;
+
+pub(crate) fn event_stream() -> (
+    EventSender,
+    BoxStream<'static, Result<AgentEvent, HarnessError>>,
+) {
+    use futures::StreamExt as _;
+    let (sender, receiver) = mpsc::channel(256);
+    let stream = futures::stream::unfold(receiver, |mut receiver| async move {
+        receiver.recv().await.map(|event| (event, receiver))
+    })
+    .boxed();
+    (sender, stream)
+}
+
+pub(crate) async fn send_event(sender: &EventSender, event: AgentEvent) -> bool {
+    sender.send(Ok(event)).await.is_ok()
+}
+
+pub(crate) async fn send_final(sender: &EventSender, event: AgentEvent) {
+    if !send_event(sender, event).await {
+        tracing::debug!("agent event receiver gone, dropping final event");
+    }
+}
+
+pub(crate) fn new_message_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+pub(crate) fn rotate_message_id(id: &mut String) -> (String, String) {
+    let previous = std::mem::replace(id, new_message_id());
+    (previous, id.clone())
+}
+
+pub const PERMISSION_ALLOW: &str = "Allow";
+pub const PERMISSION_DENY: &str = "Deny";
+pub const PERMISSION_HEADER: &str = "Permission";
+
+pub(crate) fn permission_prompt(question: impl Into<String>) -> UserInputQuestion {
+    UserInputQuestion {
+        id: new_message_id(),
+        header: PERMISSION_HEADER.into(),
+        question: question.into(),
+        options: vec![PERMISSION_ALLOW.into(), PERMISSION_DENY.into()],
+        multi_select: false,
+        prefill: None,
+        multiline: false,
+        accepts_typed_answer: false,
+    }
+}
+
+pub(crate) fn permission_granted(question_id: &str, answers: &[UserInputAnswer]) -> bool {
+    answers.iter().any(|answer| {
+        answer.question_id == question_id
+            && answer
+                .labels
+                .iter()
+                .any(|label| label.eq_ignore_ascii_case(PERMISSION_ALLOW))
+    })
+}
+
+pub(crate) fn tool_permission_prompt(tool_name: &str, call: &ToolCall) -> UserInputQuestion {
+    use i18n::t;
+    let question = match call {
+        ToolCall::Exec { command } => t!("Run `{command}`?", command = command),
+        ToolCall::WriteFile { path, .. } => t!("Write {path}?", path = path),
+        ToolCall::EditFile { path, .. } => t!("Edit {path}?", path = path),
+        ToolCall::ReadFile { path } => t!("Read {path}?", path = path),
+        ToolCall::WebFetch { url, .. } => t!("Fetch {url}?", url = url),
+        ToolCall::WebSearch { query } => t!("Search the web for \"{query}\"?", query = query),
+        ToolCall::Mcp { server, tool, .. } => {
+            t!("Use {server}: {tool}?", server = server, tool = tool)
+        }
+        _ => t!("Use {tool}?", tool = tool_name),
+    };
+    permission_prompt(question.to_string())
+}
+
+// The API rejects larger inline images.
+pub(crate) const MAX_INLINE_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+
+pub(crate) async fn read_inline_image(path: &str) -> std::io::Result<Option<Vec<u8>>> {
+    use tokio::io::AsyncReadExt as _;
+    let limit = MAX_INLINE_IMAGE_BYTES / 4 * 3;
+    let mut bytes = Vec::new();
+    tokio::fs::File::open(path)
+        .await?
+        .take((limit + 1) as u64)
+        .read_to_end(&mut bytes)
+        .await?;
+    Ok((bytes.len() <= limit).then_some(bytes))
+}
+
+pub(crate) fn image_media_type(path: &std::path::Path, bytes: &[u8]) -> Option<&'static str> {
+    let by_extension = match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("png") => Some("image/png"),
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        Some("gif") => Some("image/gif"),
+        Some("webp") => Some("image/webp"),
+        _ => None,
+    };
+    let by_content = match bytes {
+        [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
+        [0xFF, 0xD8, 0xFF, ..] => Some("image/jpeg"),
+        [b'G', b'I', b'F', b'8', ..] => Some("image/gif"),
+        [b'R', b'I', b'F', b'F', _, _, _, _, rest @ ..] if rest.starts_with(b"WEBP") => {
+            Some("image/webp")
+        }
+        _ => None,
+    };
+    by_content.or(by_extension)
 }
 
 #[derive(Clone, Debug)]
@@ -214,7 +333,7 @@ pub fn compose_child_path(cmd: &mut process::Command, exe: &std::path::Path) {
     );
 }
 
-fn compose_path<'a>(
+pub(crate) fn compose_path<'a>(
     cmd: &mut std::process::Command,
     executable_dir: impl IntoIterator<Item = &'a std::path::Path>,
 ) {

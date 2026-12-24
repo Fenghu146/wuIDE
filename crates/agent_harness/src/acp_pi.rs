@@ -776,43 +776,61 @@ pub fn pi_has_usable_credentials() -> bool {
         || local_gateway_reachable()
 }
 
-/// First provider in `models.json` that carries a credential, with its first
-/// model id. The local gateway is preferred so an existing local setup is kept
-/// as the default; both the seeder and the credential check share this order.
-pub(super) fn first_credentialed_provider(models: &Value) -> Option<(String, Option<String>)> {
-    let providers = models.get("providers")?.as_object()?;
-    let mut names: Vec<&String> = providers.keys().collect();
-    names.sort_by_key(|name| u8::from(name.as_str() != LOCAL_PROVIDER_ID));
-    for name in names {
-        let Some(entry) = providers.get(name) else {
-            continue;
-        };
-        let has_key = entry
-            .get("apiKey")
-            .and_then(Value::as_str)
-            .is_some_and(|key| !key.is_empty());
-        if has_key {
-            let first_model = entry
-                .get("models")
-                .and_then(Value::as_array)
-                .and_then(|list| list.first())
-                .and_then(|model| model.get("id"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            return Some((name.clone(), first_model));
-        }
+fn provider_entries(value: &Value) -> Option<&serde_json::Map<String, Value>> {
+    if let Some(map) = value.get("providers").and_then(Value::as_object) {
+        return Some(map);
     }
-    None
+    let map = value.as_object()?;
+    (!map.contains_key("providers") && !map.is_empty() && map.values().all(Value::is_object))
+        .then_some(map)
+}
+
+pub(super) fn credentialed_providers(models: &Value) -> impl Iterator<Item = (&String, &Value)> {
+    provider_entries(models)
+        .into_iter()
+        .flat_map(|providers| {
+            providers
+                .get_key_value(LOCAL_PROVIDER_ID)
+                .into_iter()
+                .chain(
+                    providers
+                        .iter()
+                        .filter(|(name, _)| name.as_str() != LOCAL_PROVIDER_ID),
+                )
+        })
+        .filter(|(_, entry)| {
+            entry
+                .get("apiKey")
+                .and_then(Value::as_str)
+                .is_some_and(|key| !key.trim().is_empty())
+        })
+}
+
+pub(super) fn first_credentialed_provider(models: &Value) -> Option<(String, Option<String>)> {
+    let (name, entry) = credentialed_providers(models).next()?;
+    let first_model = entry
+        .get("models")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find_map(|model| {
+            model
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+        })
+        .map(str::to_owned);
+    Some((name.clone(), first_model))
 }
 
 fn ensure_local_pi_provider(agent_dir: &Path, settings_path: &Path) -> std::io::Result<()> {
-    ensure_local_pi_provider_with(agent_dir, settings_path, local_gateway_reachable())
+    ensure_local_pi_provider_with(agent_dir, settings_path, local_gateway_reachable)
 }
 
 pub(super) fn ensure_local_pi_provider_with(
     agent_dir: &Path,
     settings_path: &Path,
-    gateway_reachable: bool,
+    gateway_reachable: impl FnOnce() -> bool,
 ) -> std::io::Result<()> {
     let models_path = agent_dir.join("models.json");
     let mut models = std::fs::read_to_string(&models_path)
@@ -822,27 +840,26 @@ pub(super) fn ensure_local_pi_provider_with(
     if !models.is_object() {
         models = json!({});
     }
-    if let Some(root) = models.as_object_mut() {
-        if !root.get("providers").is_some_and(Value::is_object) {
-            root.insert("providers".to_owned(), json!({}));
-        }
-    }
-
     // Pick the provider we will default to: the local gateway if present, else
     // any provider that carries a credential, together with its first model.
     let mut chosen = first_credentialed_provider(&models);
 
     if chosen.is_none() {
-        if !gateway_reachable {
+        if !gateway_reachable() {
             log::warn!(
                 "Pi has no provider with credentials and no local gateway is \
                  listening at {LOCAL_PROVIDER_ADDR}; leaving Pi config untouched"
             );
             return Ok(());
         }
-        if let Some(providers) = models.get_mut("providers").and_then(Value::as_object_mut) {
-            providers.insert(LOCAL_PROVIDER_ID.to_owned(), local_provider_entry());
+        if provider_entries(&models).is_some() && models.get("providers").is_none() {
+            let previous = std::mem::take(&mut models);
+            models = json!({"providers": previous});
         }
+        if !models.get("providers").is_some_and(Value::is_object) {
+            models["providers"] = json!({});
+        }
+        models["providers"][LOCAL_PROVIDER_ID] = local_provider_entry();
         write_json_file(&models_path, &models)?;
         chosen = Some((
             LOCAL_PROVIDER_ID.to_owned(),
@@ -865,7 +882,7 @@ pub(super) fn ensure_local_pi_provider_with(
     // Names Pi treats as known providers, so a cc-switch default we cannot
     // resolve gets corrected while a valid one is left untouched.
     let mut known: Vec<String> = Vec::new();
-    if let Some(providers) = models.get("providers").and_then(Value::as_object) {
+    if let Some(providers) = provider_entries(&models) {
         known.extend(providers.keys().cloned());
     }
     for name in ["auth.json", "models-store.json"] {
