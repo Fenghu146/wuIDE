@@ -158,7 +158,7 @@ mod tests {
         let mut out = smol::fs::File::create(dst).await?;
         let mut writer = ZipFileWriter::new(&mut out);
 
-        for entry in walkdir::WalkDir::new(src_dir) {
+        for entry in walkdir::WalkDir::new(src_dir).max_open(10) {
             let entry = entry?;
             let path = entry.path();
 
@@ -225,6 +225,10 @@ mod tests {
     #[test]
     fn test_extract_zip() {
         let test_dir = make_test_data();
+        // The traversal's descriptor cap must not truncate deeply nested files.
+        let deep = (0..12).fold(std::path::PathBuf::new(), |path, _| path.join("d"));
+        std::fs::create_dir_all(test_dir.path().join(&deep)).unwrap();
+        std::fs::write(test_dir.path().join(&deep).join("leaf.txt"), "deep").unwrap();
         let zip_file = test_dir.path().join("test.zip");
 
         smol::block_on(async {
@@ -241,6 +245,7 @@ mod tests {
             assert_file_content(&dst.join("foo/bar.txt"), "Foo bar.");
             assert_file_content(&dst.join("foo/dar.md"), "Bar dar.");
             assert_file_content(&dst.join("foo/bar/dar你好.txt"), "你好世界");
+            assert_file_content(&dst.join(deep).join("leaf.txt"), "deep");
         });
     }
 

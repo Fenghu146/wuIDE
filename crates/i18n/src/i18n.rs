@@ -695,6 +695,7 @@ mod tests {
         let crates = repository_root().join("crates");
         let mut keys = BTreeMap::<String, BTreeSet<PathBuf>>::new();
         for entry in walkdir::WalkDir::new(&crates)
+            .max_open(10)
             .into_iter()
             .filter_entry(|entry| {
                 let name = entry.file_name();

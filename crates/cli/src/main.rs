@@ -284,7 +284,7 @@ fn expand_directory_pair(
 fn collect_files(root: &Path) -> anyhow::Result<BTreeMap<PathBuf, PathBuf>> {
     let mut files = BTreeMap::new();
 
-    for entry in WalkDir::new(root) {
+    for entry in WalkDir::new(root).max_open(10) {
         let entry = entry?;
         if entry.file_type().is_file() {
             let rel = entry
