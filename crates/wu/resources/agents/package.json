@@ -1,6 +1,6 @@
 {
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "^1.5.1",
-    "pi-acp": "^0.0.34"
+    "@earendil-works/pi-coding-agent": "^1.10.0",
+    "pi-acp": "^0.0.36"
   }
 }
