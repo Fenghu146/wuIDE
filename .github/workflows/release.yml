@@ -373,7 +373,7 @@ jobs:
           } > release-body.md
       - name: Create the GitHub release
         if: env.PUBLISH == 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           name: WuIDE ${{ github.ref_name }}
           body_path: release-body.md
